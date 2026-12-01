@@ -1,91 +1,336 @@
-# ضعه في: .github/workflows/rebuild-apks.yml
-# ضع ملف Claude_1_261120_19.apks في جذر المستودع (أو غيّر APKS_FILE).
-# الأسرار المطلوبة (Settings > Secrets and variables > Actions):
-#   KEYSTORE_BASE64  : مفتاحك أنت بصيغة base64
-#   KEYSTORE_PASS    : كلمة مرور المفتاح
-#   KEY_ALIAS        : اسم المفتاح
-# ملاحظة: لا يمكن إعادة التوقيع بتوقيع Anthropic الأصلي. التوقيع بمفتاحك.
-
-name: Rebuild APKS
+name: Build Claude Evaluator (Server + APK)
 
 on:
+  push:
   workflow_dispatch:
 
-env:
-  APKS_FILE: Claude_1_261120_19.apks
-  APKTOOL_VERSION: 2.9.3
-
 jobs:
-  rebuild:
+  build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Install apktool
+      - name: Generate MCP server
         run: |
-          curl -L -o apktool.jar \
-            "https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VERSION}/apktool_${APKTOOL_VERSION}.jar"
+          mkdir -p server
+          cat > server/requirements.txt <<'EOF'
+          mcp>=1.10.0
+          EOF
 
-      - name: Locate Android build-tools
-        run: |
-          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
-          echo "BT=$BT" >> "$GITHUB_ENV"
+          cat > server/server.py <<'EOF'
+          import os
+          import json
+          import uuid
+          from starlette.requests import Request
+          from starlette.responses import JSONResponse
+          from mcp.server.fastmcp import FastMCP
 
-      - name: Unpack bundle
-        run: |
-          mkdir -p work/splits
-          unzip -o "$APKS_FILE" -d work/splits
+          TOKEN = os.environ.get("APP_TOKEN", "")
+          state = {"pending": None, "result": None}
 
-      - name: Decode base.apk to source (smali + resources)
-        run: |
-          java -jar apktool.jar d work/splits/base.apk -o work/src -f
+          mcp = FastMCP(
+              "claude-evaluator",
+              host="0.0.0.0",
+              port=int(os.environ.get("PORT", "8000")),
+          )
 
-      # ---- هنا تضيف تعديلاتك ----
-      # ضع ملفات التعديل في مجلد patches/ داخل المستودع:
-      #   patches/smali/...   تُنسخ فوق work/src/smali*
-      #   patches/*.patch     تُطبَّق بـ git apply
-      - name: Apply patches
-        run: |
-          if [ -d patches/smali ]; then
-            cp -r patches/smali/. work/src/smali/
-          fi
-          for p in patches/*.patch; do
-            [ -e "$p" ] && git -C work/src apply --whitespace=nowarn "../../$p" || true
-          done
+          def authorized(request: Request) -> bool:
+              return not TOKEN or request.headers.get("x-token") == TOKEN
 
-      - name: Rebuild base.apk
-        run: |
-          java -jar apktool.jar b work/src -o work/base-unsigned.apk --use-aapt2
+          @mcp.custom_route("/submit", methods=["POST"])
+          async def submit(request: Request):
+              if not authorized(request):
+                  return JSONResponse({"error": "unauthorized"}, status_code=401)
+              data = await request.json()
+              state["pending"] = {
+                  "id": uuid.uuid4().hex[:8],
+                  "reply": data.get("reply", ""),
+                  "question": data.get("question", ""),
+              }
+              state["result"] = None
+              return JSONResponse({"id": state["pending"]["id"]})
 
-      - name: Prepare keystore
-        run: |
-          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > work/my.keystore
+          @mcp.custom_route("/result", methods=["GET"])
+          async def result(request: Request):
+              if not authorized(request):
+                  return JSONResponse({"error": "unauthorized"}, status_code=401)
+              return JSONResponse(state["result"] or {"status": "waiting"})
 
-      - name: Align and sign all APKs (same key for base and splits)
-        run: |
-          mkdir -p out
-          cp work/base-unsigned.apk work/base.apk
-          for f in work/base.apk work/splits/split_*.apk; do
-            name=$(basename "$f")
-            "$BT/zipalign" -f -p 4 "$f" "work/aligned-$name"
-            "$BT/apksigner" sign \
-              --ks work/my.keystore \
-              --ks-pass pass:${{ secrets.KEYSTORE_PASS }} \
-              --ks-key-alias "${{ secrets.KEY_ALIAS }}" \
-              --out "out/$name" "work/aligned-$name"
-            "$BT/apksigner" verify "out/$name"
-          done
+          @mcp.tool()
+          def get_pending_reply() -> str:
+              """يعيد الرد الذي أرسله التطبيق وينتظر التقييم."""
+              if not state["pending"]:
+                  return "لا يوجد رد بانتظار التقييم."
+              return json.dumps(state["pending"], ensure_ascii=False)
 
-      - name: Upload result
+          @mcp.tool()
+          def publish_evaluation(
+              request_id: str,
+              accuracy: int,
+              clarity: int,
+              helpfulness: int,
+              tone: int,
+              summary: str,
+          ) -> str:
+              """يرسل نتيجة تقييمك إلى التطبيق. استخدم معرّف الرد من get_pending_reply."""
+              if not state["pending"] or state["pending"]["id"] != request_id:
+                  return "المعرّف لا يطابق الرد الحالي."
+              state["result"] = {
+                  "status": "done",
+                  "id": request_id,
+                  "accuracy": accuracy,
+                  "clarity": clarity,
+                  "helpfulness": helpfulness,
+                  "tone": tone,
+                  "summary": summary,
+              }
+              return "تم إرسال التقييم إلى التطبيق."
+
+          if __name__ == "__main__":
+              mcp.run(transport="streamable-http")
+          EOF
+
+          python3 -m pip install -q -r server/requirements.txt
+          python3 -m py_compile server/server.py && echo "server syntax OK"
+
+      - name: Upload server source
         uses: actions/upload-artifact@v4
         with:
-          name: rebuilt-apks
-          path: out/*.apk
+          name: mcp-server-source
+          path: server/
 
-# التثبيت على الهاتف بعد حذف التطبيق الرسمي:
-#   adb install-multiple out/base.apk out/split_config.arm64_v8a.apk out/split_config.xhdpi.apk
+      - name: Trigger Render redeploy (optional)
+        if: ${{ secrets.RENDER_DEPLOY_HOOK != '' }}
+        run: curl -fsS -X POST "${{ secrets.RENDER_DEPLOY_HOOK }}"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK platform and build tools
+        run: |
+          yes | sdkmanager --licenses > /dev/null
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "platform-tools"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Generate Android project
+        run: |
+          mkdir -p app/src/main/java/com/example/evaluator app/src/main/res/layout
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "ClaudeEvaluator"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.3.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.22" apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
+          EOF
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.evaluator"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.evaluator"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:label="مقيّم Claude"
+                  android:supportsRtl="true"
+                  android:theme="@android:style/Theme.Material.Light.DarkActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/layout/activity_main.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent">
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:orientation="vertical"
+                  android:padding="16dp">
+                  <EditText android:id="@+id/server"
+                      android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:hint="رابط الخادم" android:inputType="textUri" />
+                  <EditText android:id="@+id/token"
+                      android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:hint="رمز الحماية (اختياري)" android:inputType="textPassword" />
+                  <EditText android:id="@+id/question"
+                      android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:hint="السؤال (اختياري)" android:minLines="2" />
+                  <EditText android:id="@+id/reply"
+                      android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:gravity="top" android:hint="الصق رد Claude هنا" android:minLines="6" />
+                  <Button android:id="@+id/btnSend"
+                      android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:layout_marginTop="12dp" android:text="أرسل للمحادثة للتقييم" />
+                  <TextView android:id="@+id/result"
+                      android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:layout_marginTop="16dp" android:textSize="16sp"
+                      android:textIsSelectable="true" />
+              </LinearLayout>
+          </ScrollView>
+          EOF
+
+          cat > app/src/main/java/com/example/evaluator/MainActivity.kt <<'EOF'
+          package com.example.evaluator
+
+          import android.app.Activity
+          import android.os.Bundle
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.TextView
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+
+          class MainActivity : Activity() {
+
+              private val prefs by lazy { getSharedPreferences("settings", MODE_PRIVATE) }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+
+                  val server = findViewById<EditText>(R.id.server)
+                  val token = findViewById<EditText>(R.id.token)
+                  val question = findViewById<EditText>(R.id.question)
+                  val reply = findViewById<EditText>(R.id.reply)
+                  val button = findViewById<Button>(R.id.btnSend)
+                  val result = findViewById<TextView>(R.id.result)
+
+                  server.setText(prefs.getString("server", ""))
+                  token.setText(prefs.getString("token", ""))
+
+                  fun show(text: String) = runOnUiThread {
+                      result.text = text
+                      button.isEnabled = true
+                  }
+
+                  button.setOnClickListener {
+                      val base = server.text.toString().trim().trimEnd('/')
+                      val tk = token.text.toString().trim()
+                      val q = question.text.toString().trim()
+                      val text = reply.text.toString().trim()
+
+                      if (base.isEmpty() || text.isEmpty()) {
+                          result.text = "أدخل رابط الخادم والرد أولاً."
+                          return@setOnClickListener
+                      }
+
+                      prefs.edit().putString("server", base).putString("token", tk).apply()
+                      button.isEnabled = false
+                      result.text = "جارٍ الإرسال إلى المحادثة..."
+
+                      Thread {
+                          try {
+                              val body = JSONObject().put("reply", text).put("question", q).toString()
+                              val id = JSONObject(http("POST", "$base/submit", tk, body)).getString("id")
+                              result.post { result.text = "أُرسل. بانتظار تقييم المحادثة..." }
+
+                              repeat(100) {
+                                  Thread.sleep(3000)
+                                  val r = JSONObject(http("GET", "$base/result", tk, null))
+                                  if (r.optString("status") == "done" && r.optString("id") == id) {
+                                      show("الدقة: ${r.optInt("accuracy")}/10\n" +
+                                              "الوضوح: ${r.optInt("clarity")}/10\n" +
+                                              "الفائدة: ${r.optInt("helpfulness")}/10\n" +
+                                              "الأسلوب: ${r.optInt("tone")}/10\n\n" +
+                                              r.optString("summary"))
+                                      return@Thread
+                                  }
+                              }
+                              show("انتهت المهلة. تأكد أن المحادثة قيّمت الرد.")
+                          } catch (e: Exception) {
+                              show("خطأ: ${e.message}")
+                          }
+                      }.start()
+                  }
+              }
+
+              private fun http(method: String, url: String, token: String, body: String?): String {
+                  val c = (URL(url).openConnection() as HttpURLConnection).apply {
+                      requestMethod = method
+                      connectTimeout = 20000
+                      readTimeout = 30000
+                      setRequestProperty("Content-Type", "application/json")
+                      if (token.isNotEmpty()) setRequestProperty("x-token", token)
+                      if (body != null) {
+                          doOutput = true
+                          outputStream.use { it.write(body.toByteArray()) }
+                      }
+                  }
+                  val code = c.responseCode
+                  val stream = if (code in 200..299) c.inputStream else c.errorStream
+                  val text = stream.bufferedReader().use { it.readText() }
+                  if (code !in 200..299) throw Exception("HTTP $code: $text")
+                  return text
+              }
+          }
+          EOF
+
+      - name: Set up Android build
+        run: echo "project files ready"
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClaudeEvaluator-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14
