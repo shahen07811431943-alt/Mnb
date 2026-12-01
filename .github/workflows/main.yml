@@ -36,13 +36,18 @@ jobs:
       - name: Generate Android project files
         run: |
           set -e
-          rm -rf app gradle build settings.gradle.kts build.gradle.kts gradlew gradlew.bat
+          rm -rf app gradle build settings.gradle.kts build.gradle.kts gradle.properties gradlew gradlew.bat
 
           mkdir -p app/src/main/java/com/shahen/uihand
           mkdir -p app/src/main/res/xml
           mkdir -p app/src/main/res/layout
           mkdir -p app/src/main/res/values
           mkdir -p gradle/wrapper
+
+          cat <<'EOF' > gradle.properties
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          EOF
 
           cat <<'EOF' > settings.gradle.kts
           pluginManagement {
