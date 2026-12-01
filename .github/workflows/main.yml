@@ -1,4 +1,4 @@
-name: Build Claude Evaluator (Self-contained APK)
+name: Build Claude Evaluator (Auto-deploy APK)
 
 on:
   push:
@@ -8,9 +8,6 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -30,17 +27,83 @@ jobs:
           "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0"
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
 
-      - name: Download cloudflared (arm64) into the APK
+      - name: Generate project and bundled server files
         run: |
-          mkdir -p app/src/main/jniLibs/arm64-v8a
-          curl -fsSL -o app/src/main/jniLibs/arm64-v8a/libcloudflared.so \
-            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64
-          chmod 755 app/src/main/jniLibs/arm64-v8a/libcloudflared.so
-          ls -la app/src/main/jniLibs/arm64-v8a/
+          mkdir -p app/src/main/java/com/example/evaluator app/src/main/res/layout app/src/main/assets/server
 
-      - name: Generate Android project files
-        run: |
-          mkdir -p app/src/main/java/com/example/evaluator app/src/main/res/layout
+          cat > app/src/main/assets/server/requirements.txt <<'EOF'
+          mcp>=1.10.0
+          uvicorn>=0.30.0
+          EOF
+
+          cat > app/src/main/assets/server/server.py <<'EOF'
+          import os
+          import json
+          import uuid
+          import uvicorn
+          from mcp.server.fastmcp import FastMCP
+          from starlette.requests import Request
+          from starlette.responses import JSONResponse, PlainTextResponse
+
+          SECRET = os.environ.get("SECRET", "")
+          state = {"pending": None, "result": None}
+
+          mcp = FastMCP("claude-evaluator")
+
+          @mcp.tool()
+          def get_pending_reply() -> str:
+              """يعيد الرد الذي أرسله المستخدم من التطبيق وينتظر التقييم."""
+              if not state["pending"]:
+                  return "لا يوجد رد بانتظار التقييم."
+              return json.dumps(state["pending"], ensure_ascii=False)
+
+          @mcp.tool()
+          def publish_evaluation(request_id: str, accuracy: int, clarity: int, helpfulness: int, tone: int, summary: str) -> str:
+              """يرسل نتيجة تقييمك إلى التطبيق. استخدم معرّف الرد من get_pending_reply."""
+              p = state["pending"]
+              if not p or p["id"] != request_id:
+                  return "المعرّف لا يطابق الرد الحالي."
+              state["result"] = {"status": "done", "id": request_id, "accuracy": accuracy, "clarity": clarity, "helpfulness": helpfulness, "tone": tone, "summary": summary}
+              return "تم إرسال التقييم إلى التطبيق."
+
+          async def submit(request: Request):
+              data = await request.json()
+              rid = uuid.uuid4().hex[:8]
+              state["pending"] = {"id": rid, "reply": data.get("reply", ""), "question": data.get("question", "")}
+              state["result"] = None
+              return JSONResponse({"id": rid})
+
+          async def result(request: Request):
+              return JSONResponse(state["result"] or {"status": "waiting"})
+
+          app = mcp.streamable_http_app()
+          app.add_route("/submit", submit, methods=["POST"])
+          app.add_route("/result", result, methods=["GET"])
+
+          class SecretPath:
+              def __init__(self, inner, secret):
+                  self.inner = inner
+                  self.prefix = "/" + secret
+
+              async def __call__(self, scope, receive, send):
+                  if scope["type"] != "http":
+                      await self.inner(scope, receive, send)
+                      return
+                  path = scope["path"]
+                  if path == "/health":
+                      await PlainTextResponse("ok")(scope, receive, send)
+                      return
+                  if SECRET and (path == self.prefix or path.startswith(self.prefix + "/")):
+                      scope = dict(scope)
+                      scope["path"] = path[len(self.prefix):] or "/"
+                      await self.inner(scope, receive, send)
+                      return
+                  await PlainTextResponse("not found", status_code=404)(scope, receive, send)
+
+          if __name__ == "__main__":
+              port = int(os.environ.get("PORT", "10000"))
+              uvicorn.run(SecretPath(app, SECRET), host="0.0.0.0", port=port)
+          EOF
 
           cat > settings.gradle.kts <<'EOF'
           pluginManagement {
@@ -86,9 +149,6 @@ jobs:
                   targetCompatibility = JavaVersion.VERSION_17
               }
               kotlinOptions { jvmTarget = "17" }
-              packaging {
-                  jniLibs { useLegacyPackaging = true }
-              }
           }
           EOF
 
@@ -96,13 +156,9 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET" />
-              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
-              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
               <application
                   android:label="مقيّم Claude"
                   android:supportsRtl="true"
-                  android:extractNativeLibs="true"
                   android:theme="@android:style/Theme.Material.Light.DarkActionBar">
                   <activity android:name=".MainActivity" android:exported="true">
                       <intent-filter>
@@ -110,10 +166,6 @@ jobs:
                           <category android:name="android.intent.category.LAUNCHER" />
                       </intent-filter>
                   </activity>
-                  <service
-                      android:name=".TunnelService"
-                      android:exported="false"
-                      android:foregroundServiceType="dataSync" />
               </application>
           </manifest>
           EOF
@@ -128,20 +180,26 @@ jobs:
                   android:layout_height="wrap_content"
                   android:orientation="vertical"
                   android:padding="16dp">
-                  <Button android:id="@+id/btnStart"
+                  <EditText android:id="@+id/etGh"
                       android:layout_width="match_parent" android:layout_height="wrap_content"
-                      android:text="تشغيل الخادم" />
-                  <Button android:id="@+id/btnStop"
+                      android:hint="توكن GitHub" android:inputType="textPassword" />
+                  <EditText android:id="@+id/etRender"
                       android:layout_width="match_parent" android:layout_height="wrap_content"
-                      android:text="إيقاف" />
+                      android:hint="مفتاح Render API" android:inputType="textPassword" />
+                  <EditText android:id="@+id/etRepo"
+                      android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:hint="اسم المستودع" android:inputType="text" />
+                  <Button android:id="@+id/btnDeploy"
+                      android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:text="انشر الخادم تلقائياً" />
                   <Button android:id="@+id/btnCopy"
                       android:layout_width="match_parent" android:layout_height="wrap_content"
                       android:text="نسخ رابط المحادثة" />
-                  <EditText android:id="@+id/question"
+                  <EditText android:id="@+id/etQuestion"
                       android:layout_width="match_parent" android:layout_height="wrap_content"
                       android:layout_marginTop="16dp"
                       android:hint="السؤال (اختياري)" android:minLines="2" />
-                  <EditText android:id="@+id/reply"
+                  <EditText android:id="@+id/etReply"
                       android:layout_width="match_parent" android:layout_height="wrap_content"
                       android:gravity="top" android:hint="الصق رد Claude هنا" android:minLines="6" />
                   <Button android:id="@+id/btnSend"
@@ -149,267 +207,119 @@ jobs:
                       android:text="أرسل للتقييم" />
                   <TextView android:id="@+id/status"
                       android:layout_width="match_parent" android:layout_height="wrap_content"
-                      android:layout_marginTop="16dp" android:textSize="13sp" />
+                      android:layout_marginTop="16dp" android:textSize="14sp"
+                      android:textIsSelectable="true" />
               </LinearLayout>
           </ScrollView>
           EOF
 
-          cat > app/src/main/java/com/example/evaluator/Store.kt <<'EOF'
+          cat > app/src/main/java/com/example/evaluator/Api.kt <<'EOF'
           package com.example.evaluator
 
-          import org.json.JSONObject
-
-          object Store {
-              @Volatile var pending: JSONObject? = null
-              @Volatile var result: JSONObject? = null
-              @Volatile var status: String = "متوقف"
-              @Volatile var publicUrl: String = ""
-              @Volatile var log: String = ""
-          }
-          EOF
-
-          cat > app/src/main/java/com/example/evaluator/McpServer.kt <<'EOF'
-          package com.example.evaluator
-
+          import android.util.Base64
           import org.json.JSONArray
           import org.json.JSONObject
-          import java.io.ByteArrayOutputStream
-          import java.io.InputStream
-          import java.io.OutputStream
-          import java.net.InetAddress
-          import java.net.ServerSocket
-          import java.net.Socket
+          import java.net.HttpURLConnection
+          import java.net.URL
 
-          class McpServer(private val port: Int, private val secret: String) {
-              private var ss: ServerSocket? = null
-
-              fun start() {
-                  val sock = ServerSocket(port, 50, InetAddress.getByName("127.0.0.1"))
-                  ss = sock
-                  Thread {
-                      while (!sock.isClosed) {
-                          try {
-                              val c = sock.accept()
-                              Thread { handle(c) }.start()
-                          } catch (e: Exception) {
-                              break
-                          }
-                      }
-                  }.start()
-              }
-
-              fun stop() {
-                  ss?.close()
-              }
-
-              private fun handle(c: Socket) {
-                  c.use { sock ->
-                      val inp = sock.getInputStream()
-                      val head = readHead(inp)
-                      val lines = head.split("\r\n")
-                      val parts = lines[0].split(" ")
-                      val method = parts.getOrElse(0) { "" }
-                      val path = parts.getOrElse(1) { "" }
-                      val len = lines.drop(1)
-                          .firstOrNull { it.lowercase().startsWith("content-length:") }
-                          ?.substringAfter(":")?.trim()?.toIntOrNull() ?: 0
-                      val body = ByteArray(len)
-                      var got = 0
-                      while (got < len) {
-                          val n = inp.read(body, got, len - got)
-                          if (n < 0) break
-                          got += n
-                      }
-                      val text = String(body, 0, got, Charsets.UTF_8)
-                      val (code, resp) =
-                          if (method == "POST" && path == "/$secret/mcp") rpc(text)
-                          else Pair(404, "")
-                      send(sock.getOutputStream(), code, resp)
+          object Http {
+              fun call(method: String, url: String, headers: Map<String, String>, body: String?): Pair<Int, String> {
+                  val c = URL(url).openConnection() as HttpURLConnection
+                  c.requestMethod = method
+                  c.connectTimeout = 30000
+                  c.readTimeout = 60000
+                  c.setRequestProperty("User-Agent", "claude-evaluator")
+                  for ((k, v) in headers) c.setRequestProperty(k, v)
+                  if (body != null) {
+                      c.doOutput = true
+                      c.setRequestProperty("Content-Type", "application/json")
+                      c.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
                   }
-              }
-
-              private fun readHead(inp: InputStream): String {
-                  val buf = ByteArrayOutputStream()
-                  var last = 0
-                  while (true) {
-                      val b = inp.read()
-                      if (b < 0) break
-                      buf.write(b)
-                      last = (last shl 8) or b
-                      if (last == 0x0D0A0D0A) break
-                  }
-                  return buf.toString(Charsets.ISO_8859_1.name())
-              }
-
-              private fun send(out: OutputStream, code: Int, body: String) {
-                  val bytes = body.toByteArray(Charsets.UTF_8)
-                  val reason = when (code) {
-                      200 -> "OK"
-                      202 -> "Accepted"
-                      400 -> "Bad Request"
-                      else -> "Not Found"
-                  }
-                  val head = "HTTP/1.1 $code $reason\r\n" +
-                          "Content-Type: application/json\r\n" +
-                          "Content-Length: ${bytes.size}\r\n" +
-                          "Connection: close\r\n\r\n"
-                  out.write(head.toByteArray(Charsets.ISO_8859_1))
-                  out.write(bytes)
-                  out.flush()
-              }
-
-              private fun rpc(text: String): Pair<Int, String> {
-                  val req = try {
-                      JSONObject(text)
-                  } catch (e: Exception) {
-                      return Pair(400, "")
-                  }
-                  if (!req.has("id")) return Pair(202, "")
-                  val id = req.get("id")
-                  val params = req.optJSONObject("params") ?: JSONObject()
-                  val out = JSONObject().put("jsonrpc", "2.0").put("id", id)
-                  when (req.optString("method")) {
-                      "initialize" -> out.put("result", JSONObject()
-                          .put("protocolVersion", "2025-06-18")
-                          .put("capabilities", JSONObject().put("tools", JSONObject()))
-                          .put("serverInfo", JSONObject().put("name", "claude-evaluator").put("version", "1.0")))
-                      "ping" -> out.put("result", JSONObject())
-                      "tools/list" -> out.put("result", JSONObject().put("tools", tools()))
-                      "tools/call" -> out.put("result", call(
-                          params.optString("name"),
-                          params.optJSONObject("arguments") ?: JSONObject()
-                      ))
-                      else -> out.put("error", JSONObject().put("code", -32601).put("message", "method not found"))
-                  }
-                  return Pair(200, out.toString())
-              }
-
-              private fun tools(): JSONArray {
-                  val arr = JSONArray()
-                  arr.put(JSONObject()
-                      .put("name", "get_pending_reply")
-                      .put("description", "يعيد الرد الذي أرسله المستخدم من التطبيق وينتظر التقييم. استدعِه أولاً.")
-                      .put("inputSchema", JSONObject().put("type", "object").put("properties", JSONObject())))
-                  arr.put(JSONObject()
-                      .put("name", "publish_evaluation")
-                      .put("description", "يرسل نتيجة تقييمك إلى التطبيق. استخدم معرّف الرد من get_pending_reply.")
-                      .put("inputSchema", JSONObject()
-                          .put("type", "object")
-                          .put("properties", JSONObject()
-                              .put("request_id", JSONObject().put("type", "string"))
-                              .put("accuracy", JSONObject().put("type", "integer"))
-                              .put("clarity", JSONObject().put("type", "integer"))
-                              .put("helpfulness", JSONObject().put("type", "integer"))
-                              .put("tone", JSONObject().put("type", "integer"))
-                              .put("summary", JSONObject().put("type", "string")))
-                          .put("required", JSONArray(listOf(
-                              "request_id", "accuracy", "clarity", "helpfulness", "tone", "summary"
-                          )))))
-                  return arr
-              }
-
-              private fun call(name: String, args: JSONObject): JSONObject {
-                  val text: String = when (name) {
-                      "get_pending_reply" -> Store.pending?.toString() ?: "لا يوجد رد بانتظار التقييم."
-                      "publish_evaluation" -> {
-                          val p = Store.pending
-                          if (p == null || p.optString("id") != args.optString("request_id")) {
-                              "المعرّف لا يطابق الرد الحالي."
-                          } else {
-                              Store.result = JSONObject()
-                                  .put("id", p.optString("id"))
-                                  .put("accuracy", args.optInt("accuracy"))
-                                  .put("clarity", args.optInt("clarity"))
-                                  .put("helpfulness", args.optInt("helpfulness"))
-                                  .put("tone", args.optInt("tone"))
-                                  .put("summary", args.optString("summary"))
-                              "تم إرسال التقييم إلى التطبيق."
-                          }
-                      }
-                      else -> "أداة غير معروفة."
-                  }
-                  return JSONObject().put("content",
-                      JSONArray().put(JSONObject().put("type", "text").put("text", text)))
+                  val code = c.responseCode
+                  val stream = if (code in 200..299) c.inputStream else c.errorStream
+                  val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
+                  return Pair(code, text)
               }
           }
-          EOF
 
-          cat > app/src/main/java/com/example/evaluator/TunnelService.kt <<'EOF'
-          package com.example.evaluator
+          class GitHub(token: String) {
+              private val h = mapOf(
+                  "Authorization" to "Bearer $token",
+                  "Accept" to "application/vnd.github+json"
+              )
 
-          import android.app.Notification
-          import android.app.NotificationChannel
-          import android.app.NotificationManager
-          import android.app.Service
-          import android.content.Intent
-          import android.os.IBinder
-          import java.io.File
-
-          class TunnelService : Service() {
-              private var proc: Process? = null
-              private var server: McpServer? = null
-
-              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-                  if (proc != null) return START_STICKY
-                  val secret = intent?.getStringExtra("secret") ?: return START_NOT_STICKY
-
-                  val chId = "tunnel"
-                  getSystemService(NotificationManager::class.java).createNotificationChannel(
-                      NotificationChannel(chId, "Claude Evaluator", NotificationManager.IMPORTANCE_LOW)
-                  )
-                  val n = Notification.Builder(this, chId)
-                      .setContentTitle("مقيّم Claude يعمل")
-                      .setContentText("الخادم والنفق يعملان في الخلفية")
-                      .setSmallIcon(android.R.drawable.stat_notify_sync)
-                      .build()
-                  startForeground(1, n)
-
-                  Store.status = "جارٍ التشغيل..."
-                  Store.publicUrl = ""
-                  Store.result = null
-                  Store.log = "بدء الخادم المحلي على 127.0.0.1:8080\n"
-                  server = McpServer(8080, secret).also { it.start() }
-
-                  val bin = File(applicationInfo.nativeLibraryDir, "libcloudflared.so")
-                  Store.log += "المسار: ${bin.absolutePath}\nexists=${bin.exists()}\n"
-                  val pb = ProcessBuilder(
-                      bin.absolutePath, "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:8080"
-                  ).redirectErrorStream(true)
-                  pb.environment()["HOME"] = filesDir.absolutePath
-                  proc = pb.start()
-                  Store.log += "تم تشغيل cloudflared\n"
-
-                  Thread {
-                      val re = Regex("https://[a-z0-9-]+\\.trycloudflare\\.com")
-                      proc?.inputStream?.bufferedReader()?.forEachLine { line ->
-                          Store.log = (Store.log + line + "\n").takeLast(6000)
-                          if (Store.publicUrl.isEmpty()) {
-                              re.findAll(line).map { it.value }
-                                  .firstOrNull { !it.startsWith("https://api.") }
-                                  ?.let {
-                                      Store.publicUrl = it
-                                      Store.status = "يعمل"
-                                  }
-                          }
-                      }
-                      Store.log += "\n[انتهت عملية cloudflared]\n"
-                      if (Store.publicUrl.isEmpty()) Store.status = "فشل بدء النفق"
-                  }.start()
-
-                  return START_STICKY
+              fun login(): String {
+                  val (c, t) = Http.call("GET", "https://api.github.com/user", h, null)
+                  if (c != 200) throw Exception("توكن GitHub غير صالح ($c)")
+                  return JSONObject(t).getString("login")
               }
 
-              override fun onDestroy() {
-                  proc?.destroy()
-                  proc = null
-                  server?.stop()
-                  server = null
-                  Store.publicUrl = ""
-                  Store.status = "متوقف"
-                  super.onDestroy()
+              fun ensureRepo(login: String, repo: String) {
+                  val (c, _) = Http.call("GET", "https://api.github.com/repos/$login/$repo", h, null)
+                  if (c == 200) return
+                  val body = JSONObject().put("name", repo).put("private", false).put("auto_init", true).toString()
+                  val (c2, t2) = Http.call("POST", "https://api.github.com/user/repos", h, body)
+                  if (c2 !in 200..299) throw Exception("فشل إنشاء المستودع ($c2): $t2")
+                  Thread.sleep(3000)
               }
 
-              override fun onBind(intent: Intent?): IBinder? = null
+              fun putFile(login: String, repo: String, path: String, bytes: ByteArray) {
+                  val url = "https://api.github.com/repos/$login/$repo/contents/$path"
+                  val (c, t) = Http.call("GET", url, h, null)
+                  val sha = if (c == 200) JSONObject(t).getString("sha") else null
+                  val body = JSONObject()
+                      .put("message", "update $path")
+                      .put("content", Base64.encodeToString(bytes, Base64.NO_WRAP))
+                  if (sha != null) body.put("sha", sha)
+                  val (c2, t2) = Http.call("PUT", url, h, body.toString())
+                  if (c2 !in 200..299) throw Exception("فشل رفع $path ($c2): $t2")
+              }
+          }
+
+          class Render(key: String) {
+              private val base = "https://api.render.com/v1"
+              private val h = mapOf("Authorization" to "Bearer $key", "Accept" to "application/json")
+
+              private fun unwrap(j: JSONObject): JSONObject = j.optJSONObject("service") ?: j
+
+              fun ownerId(): String {
+                  val (c, t) = Http.call("GET", "$base/owners", h, null)
+                  if (c != 200) throw Exception("مفتاح Render غير صالح ($c): $t")
+                  val first = JSONArray(t).getJSONObject(0)
+                  return first.optJSONObject("owner")?.getString("id") ?: first.getString("id")
+              }
+
+              fun createService(owner: String, name: String, repoUrl: String, secret: String): String {
+                  val body = JSONObject()
+                      .put("type", "web_service")
+                      .put("name", name)
+                      .put("ownerId", owner)
+                      .put("repo", repoUrl)
+                      .put("branch", "main")
+                      .put("autoDeploy", "yes")
+                      .put("serviceDetails", JSONObject()
+                          .put("env", "python")
+                          .put("plan", "free")
+                          .put("region", "oregon")
+                          .put("envSpecificDetails", JSONObject()
+                              .put("buildCommand", "pip install -r server/requirements.txt")
+                              .put("startCommand", "python server/server.py")))
+                      .put("envVars", JSONArray().put(JSONObject().put("key", "SECRET").put("value", secret)))
+                  val (c, t) = Http.call("POST", "$base/services", h, body.toString())
+                  if (c !in 200..299) throw Exception("فشل إنشاء الخدمة ($c): $t")
+                  return unwrap(JSONObject(t)).getString("id")
+              }
+
+              fun url(sid: String): String {
+                  val (c, t) = Http.call("GET", "$base/services/$sid", h, null)
+                  if (c !in 200..299) return ""
+                  return unwrap(JSONObject(t)).optJSONObject("serviceDetails")?.optString("url") ?: ""
+              }
+
+              fun deploy(sid: String) {
+                  val (c, t) = Http.call("POST", "$base/services/$sid/deploys", h, "{}")
+                  if (c !in 200..299) throw Exception("فشل النشر ($c): $t")
+              }
           }
           EOF
 
@@ -420,7 +330,6 @@ jobs:
           import android.content.ClipData
           import android.content.ClipboardManager
           import android.content.Context
-          import android.content.Intent
           import android.os.Bundle
           import android.os.Handler
           import android.os.Looper
@@ -434,34 +343,36 @@ jobs:
           class MainActivity : Activity() {
 
               private val prefs by lazy { getSharedPreferences("cfg", MODE_PRIVATE) }
-              private val handler = Handler(Looper.getMainLooper())
+              private val ui = Handler(Looper.getMainLooper())
+              private val logBuf = StringBuilder()
               private lateinit var status: TextView
+              private lateinit var etGh: EditText
+              private lateinit var etRender: EditText
+              private lateinit var etRepo: EditText
+              private lateinit var etQuestion: EditText
+              private lateinit var etReply: EditText
 
-              private val ticker = object : Runnable {
-                  override fun run() {
-                      refresh()
-                      handler.postDelayed(this, 1000)
+              private fun log(msg: String) {
+                  ui.post {
+                      logBuf.append(msg).append("\n")
+                      status.text = logBuf.toString()
                   }
               }
 
+              private fun toast(msg: String) {
+                  ui.post { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
+              }
+
               private fun secret(): String {
-                  val saved = prefs.getString("secret", null)
-                  if (saved != null) return saved
+                  prefs.getString("secret", null)?.let { return it }
                   val s = UUID.randomUUID().toString().replace("-", "")
                   prefs.edit().putString("secret", s).apply()
                   return s
               }
 
-              private fun connectorUrl(): String = "${Store.publicUrl}/${secret()}/mcp"
-
-              private fun copyConnector() {
-                  if (Store.publicUrl.isEmpty()) {
-                      Toast.makeText(this, "لم يُلتقط رابط بعد، انظر السجل", Toast.LENGTH_SHORT).show()
-                  } else {
-                      val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                      cm.setPrimaryClip(ClipData.newPlainText("connector", connectorUrl()))
-                      Toast.makeText(this, "تم نسخ الرابط", Toast.LENGTH_SHORT).show()
-                  }
+              private fun connectorUrl(): String {
+                  val host = prefs.getString("host", "") ?: ""
+                  return if (host.isEmpty()) "" else "$host/${secret()}/mcp"
               }
 
               override fun onCreate(savedInstanceState: Bundle?) {
@@ -469,66 +380,144 @@ jobs:
                   setContentView(R.layout.activity_main)
 
                   status = findViewById(R.id.status)
-                  val question = findViewById<EditText>(R.id.question)
-                  val reply = findViewById<EditText>(R.id.reply)
+                  etGh = findViewById(R.id.etGh)
+                  etRender = findViewById(R.id.etRender)
+                  etRepo = findViewById(R.id.etRepo)
+                  etQuestion = findViewById(R.id.etQuestion)
+                  etReply = findViewById(R.id.etReply)
 
-                  status.setOnClickListener { copyConnector() }
+                  etGh.setText(prefs.getString("gh", ""))
+                  etRender.setText(prefs.getString("rnd", ""))
+                  etRepo.setText(prefs.getString("repo", "claude-evaluator-server"))
+                  val host = prefs.getString("host", "") ?: ""
+                  status.text = if (host.isEmpty()) "لم يُنشر الخادم بعد" else "الخادم: $host"
 
-                  findViewById<Button>(R.id.btnStart).setOnClickListener {
-                      val i = Intent(this, TunnelService::class.java).putExtra("secret", secret())
-                      startForegroundService(i)
-                  }
-
-                  findViewById<Button>(R.id.btnStop).setOnClickListener {
-                      stopService(Intent(this, TunnelService::class.java))
-                  }
-
-                  findViewById<Button>(R.id.btnCopy).setOnClickListener { copyConnector() }
-
-                  findViewById<Button>(R.id.btnSend).setOnClickListener {
-                      val text = reply.text.toString().trim()
-                      if (text.isEmpty()) {
-                          Toast.makeText(this, "الصق الرد أولاً", Toast.LENGTH_SHORT).show()
+                  findViewById<Button>(R.id.btnDeploy).setOnClickListener {
+                      val gh = etGh.text.toString().trim()
+                      val rnd = etRender.text.toString().trim()
+                      val repo = etRepo.text.toString().trim().ifEmpty { "claude-evaluator-server" }
+                      if (gh.isEmpty() || rnd.isEmpty()) {
+                          toast("أدخل التوكنين أولاً")
                           return@setOnClickListener
                       }
-                      Store.result = null
-                      Store.pending = JSONObject()
-                          .put("id", UUID.randomUUID().toString().take(8))
-                          .put("reply", text)
-                          .put("question", question.text.toString().trim())
-                      reply.setText("")
+                      prefs.edit().putString("gh", gh).putString("rnd", rnd).putString("repo", repo).apply()
+                      logBuf.clear()
+                      Thread {
+                          try {
+                              deploy(gh, rnd, repo)
+                          } catch (e: Exception) {
+                              log("خطأ: ${e.message}")
+                          }
+                      }.start()
+                  }
+
+                  findViewById<Button>(R.id.btnCopy).setOnClickListener {
+                      val url = connectorUrl()
+                      if (url.isEmpty()) {
+                          toast("انشر الخادم أولاً")
+                      } else {
+                          val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                          cm.setPrimaryClip(ClipData.newPlainText("connector", url))
+                          toast("تم نسخ الرابط")
+                      }
+                  }
+
+                  findViewById<Button>(R.id.btnSend).setOnClickListener {
+                      val reply = etReply.text.toString().trim()
+                      if (reply.isEmpty()) {
+                          toast("الصق الرد أولاً")
+                          return@setOnClickListener
+                      }
+                      val q = etQuestion.text.toString().trim()
+                      etReply.setText("")
+                      Thread {
+                          try {
+                              send(q, reply)
+                          } catch (e: Exception) {
+                              log("خطأ: ${e.message}")
+                          }
+                      }.start()
                   }
               }
 
-              override fun onResume() {
-                  super.onResume()
-                  handler.post(ticker)
+              private fun deploy(gh: String, rnd: String, repoName: String) {
+                  log("--- بدء النشر ---")
+                  val github = GitHub(gh)
+                  val login = github.login()
+                  log("GitHub: $login")
+                  github.ensureRepo(login, repoName)
+                  for (f in listOf("server.py", "requirements.txt")) {
+                      val bytes = assets.open("server/$f").use { it.readBytes() }
+                      github.putFile(login, repoName, "server/$f", bytes)
+                      log("رُفع $f")
+                  }
+
+                  val render = Render(rnd)
+                  var sid = prefs.getString("sid", "") ?: ""
+                  if (sid.isEmpty()) {
+                      log("إنشاء خدمة Render...")
+                      val name = "claude-eval-" + (1..6).map { "abcdefghijklmnopqrstuvwxyz0123456789".random() }.joinToString("")
+                      val owner = render.ownerId()
+                      sid = render.createService(owner, name, "https://github.com/$login/$repoName", secret())
+                      prefs.edit().putString("sid", sid).apply()
+                  } else {
+                      log("إعادة نشر الخدمة...")
+                      render.deploy(sid)
+                  }
+
+                  log("انتظار الرابط...")
+                  var url = ""
+                  for (i in 0 until 60) {
+                      url = render.url(sid)
+                      if (url.isNotEmpty()) break
+                      Thread.sleep(5000)
+                  }
+                  if (url.isEmpty()) throw Exception("لم يظهر الرابط بعد، اضغط النشر مرة أخرى بعد دقيقة")
+                  prefs.edit().putString("host", url).apply()
+                  log("الرابط: $url")
+
+                  log("انتظار جاهزية الخادم (قد تستغرق عدة دقائق في أول مرة)...")
+                  var ready = false
+                  for (i in 0 until 60) {
+                      try {
+                          if (Http.call("GET", "$url/health", emptyMap(), null).first == 200) {
+                              ready = true
+                              break
+                          }
+                      } catch (e: Exception) {
+                      }
+                      Thread.sleep(5000)
+                  }
+                  log(if (ready) "الخادم جاهز. انسخ رابط المحادثة الآن." else "الخادم ما زال يبدأ، جرّب بعد دقيقة.")
               }
 
-              override fun onPause() {
-                  super.onPause()
-                  handler.removeCallbacks(ticker)
-              }
-
-              private fun refresh() {
-                  val sb = StringBuilder()
-                  sb.append("الحالة: ").append(Store.status).append("\n\n")
-                  if (Store.publicUrl.isNotEmpty()) {
-                      sb.append("رابط المحادثة (اضغط الحالة للنسخ):\n")
-                          .append(connectorUrl()).append("\n\n")
+              private fun send(question: String, reply: String) {
+                  val host = prefs.getString("host", "") ?: ""
+                  if (host.isEmpty()) throw Exception("انشر الخادم أولاً")
+                  val secret = secret()
+                  val body = JSONObject().put("reply", reply).put("question", question).toString()
+                  val (c, t) = Http.call("POST", "$host/$secret/submit", emptyMap(), body)
+                  if (c !in 200..299) throw Exception("فشل الإرسال ($c): $t")
+                  val id = JSONObject(t).getString("id")
+                  log("أُرسل. بانتظار تقييم Claude في المحادثة...")
+                  for (i in 0 until 120) {
+                      Thread.sleep(3000)
+                      val (c2, t2) = Http.call("GET", "$host/$secret/result", emptyMap(), null)
+                      if (c2 in 200..299) {
+                          val r = JSONObject(t2)
+                          if (r.optString("status") == "done" && r.optString("id") == id) {
+                              log(
+                                  "الدقة: ${r.optInt("accuracy")}/10\n" +
+                                  "الوضوح: ${r.optInt("clarity")}/10\n" +
+                                  "الفائدة: ${r.optInt("helpfulness")}/10\n" +
+                                  "الأسلوب: ${r.optInt("tone")}/10\n\n" +
+                                  r.optString("summary")
+                              )
+                              return
+                          }
+                      }
                   }
-                  val r = Store.result
-                  if (r != null) {
-                      sb.append("الدقة: ${r.optInt("accuracy")}/10\n")
-                      sb.append("الوضوح: ${r.optInt("clarity")}/10\n")
-                      sb.append("الفائدة: ${r.optInt("helpfulness")}/10\n")
-                      sb.append("الأسلوب: ${r.optInt("tone")}/10\n\n")
-                      sb.append(r.optString("summary")).append("\n\n")
-                  } else if (Store.pending != null) {
-                      sb.append("تم الإرسال، بانتظار تقييم Claude...\n\n")
-                  }
-                  sb.append("--- سجل النفق ---\n").append(Store.log)
-                  status.text = sb.toString()
+                  log("انتهت المهلة. اطلب من Claude التقييم ثم أعد المحاولة.")
               }
           }
           EOF
