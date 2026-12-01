@@ -1,4 +1,4 @@
-name: Build Claude Evaluator (Server + APK)
+name: Build Claude Evaluator (Self-contained APK)
 
 on:
   push:
@@ -10,105 +10,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Generate MCP server files
-        run: |
-          mkdir -p server
-          cat > server/requirements.txt <<'EOF'
-          mcp>=1.10.0
-          EOF
-
-          cat > server/server.py <<'EOF'
-          import os
-          import json
-          import uuid
-          from starlette.requests import Request
-          from starlette.responses import JSONResponse
-          from mcp.server.fastmcp import FastMCP
-
-          TOKEN = os.environ.get("APP_TOKEN", "")
-          state = {"pending": None, "result": None}
-
-          mcp = FastMCP(
-              "claude-evaluator",
-              host="0.0.0.0",
-              port=int(os.environ.get("PORT", "8000")),
-          )
-
-          def authorized(request: Request) -> bool:
-              return not TOKEN or request.headers.get("x-token") == TOKEN
-
-          @mcp.custom_route("/submit", methods=["POST"])
-          async def submit(request: Request):
-              if not authorized(request):
-                  return JSONResponse({"error": "unauthorized"}, status_code=401)
-              data = await request.json()
-              state["pending"] = {
-                  "id": uuid.uuid4().hex[:8],
-                  "reply": data.get("reply", ""),
-                  "question": data.get("question", ""),
-              }
-              state["result"] = None
-              return JSONResponse({"id": state["pending"]["id"]})
-
-          @mcp.custom_route("/result", methods=["GET"])
-          async def result(request: Request):
-              if not authorized(request):
-                  return JSONResponse({"error": "unauthorized"}, status_code=401)
-              return JSONResponse(state["result"] or {"status": "waiting"})
-
-          @mcp.tool()
-          def get_pending_reply() -> str:
-              """يعيد الرد الذي أرسله التطبيق وينتظر التقييم."""
-              if not state["pending"]:
-                  return "لا يوجد رد بانتظار التقييم."
-              return json.dumps(state["pending"], ensure_ascii=False)
-
-          @mcp.tool()
-          def publish_evaluation(
-              request_id: str,
-              accuracy: int,
-              clarity: int,
-              helpfulness: int,
-              tone: int,
-              summary: str,
-          ) -> str:
-              """يرسل نتيجة تقييمك إلى التطبيق. استخدم معرّف الرد من get_pending_reply."""
-              if not state["pending"] or state["pending"]["id"] != request_id:
-                  return "المعرّف لا يطابق الرد الحالي."
-              state["result"] = {
-                  "status": "done",
-                  "id": request_id,
-                  "accuracy": accuracy,
-                  "clarity": clarity,
-                  "helpfulness": helpfulness,
-                  "tone": tone,
-                  "summary": summary,
-              }
-              return "تم إرسال التقييم إلى التطبيق."
-
-          if __name__ == "__main__":
-              mcp.run(transport="streamable-http")
-          EOF
-
-          python3 -m py_compile server/server.py && echo "server syntax OK"
-
-      - name: Upload server source
-        uses: actions/upload-artifact@v4
-        with:
-          name: mcp-server-source
-          path: server/
-
-      - name: Trigger Render redeploy (optional)
-        env:
-          RENDER_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
-        run: |
-          if [ -n "$RENDER_HOOK" ]; then
-            curl -fsS -X POST "$RENDER_HOOK"
-            echo "Render redeploy triggered"
-          else
-            echo "RENDER_DEPLOY_HOOK not set, skipping"
-          fi
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -128,6 +29,14 @@ jobs:
           yes | "$SDKMANAGER" --licenses > /dev/null || true
           "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0"
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+
+      - name: Download cloudflared (arm64) into the APK
+        run: |
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          curl -fsSL -o app/src/main/jniLibs/arm64-v8a/libcloudflared.so \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64
+          chmod 755 app/src/main/jniLibs/arm64-v8a/libcloudflared.so
+          ls -la app/src/main/jniLibs/arm64-v8a/
 
       - name: Generate Android project files
         run: |
@@ -167,7 +76,7 @@ jobs:
               compileSdk = 34
               defaultConfig {
                   applicationId = "com.example.evaluator"
-                  minSdk = 24
+                  minSdk = 26
                   targetSdk = 34
                   versionCode = 1
                   versionName = "1.0"
@@ -177,6 +86,9 @@ jobs:
                   targetCompatibility = JavaVersion.VERSION_17
               }
               kotlinOptions { jvmTarget = "17" }
+              packaging {
+                  jniLibs { useLegacyPackaging = true }
+              }
           }
           EOF
 
@@ -184,9 +96,13 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
               <application
                   android:label="مقيّم Claude"
                   android:supportsRtl="true"
+                  android:extractNativeLibs="true"
                   android:theme="@android:style/Theme.Material.Light.DarkActionBar">
                   <activity android:name=".MainActivity" android:exported="true">
                       <intent-filter>
@@ -194,6 +110,10 @@ jobs:
                           <category android:name="android.intent.category.LAUNCHER" />
                       </intent-filter>
                   </activity>
+                  <service
+                      android:name=".TunnelService"
+                      android:exported="false"
+                      android:foregroundServiceType="dataSync" />
               </application>
           </manifest>
           EOF
@@ -208,122 +128,394 @@ jobs:
                   android:layout_height="wrap_content"
                   android:orientation="vertical"
                   android:padding="16dp">
-                  <EditText android:id="@+id/server"
+                  <Button android:id="@+id/btnStart"
                       android:layout_width="match_parent" android:layout_height="wrap_content"
-                      android:hint="رابط الخادم" android:inputType="textUri" />
-                  <EditText android:id="@+id/token"
+                      android:text="تشغيل الخادم" />
+                  <Button android:id="@+id/btnStop"
                       android:layout_width="match_parent" android:layout_height="wrap_content"
-                      android:hint="رمز الحماية (اختياري)" android:inputType="textPassword" />
+                      android:text="إيقاف" />
+                  <Button android:id="@+id/btnCopy"
+                      android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:text="نسخ رابط المحادثة" />
                   <EditText android:id="@+id/question"
                       android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:layout_marginTop="16dp"
                       android:hint="السؤال (اختياري)" android:minLines="2" />
                   <EditText android:id="@+id/reply"
                       android:layout_width="match_parent" android:layout_height="wrap_content"
                       android:gravity="top" android:hint="الصق رد Claude هنا" android:minLines="6" />
                   <Button android:id="@+id/btnSend"
                       android:layout_width="match_parent" android:layout_height="wrap_content"
-                      android:layout_marginTop="12dp" android:text="أرسل للمحادثة للتقييم" />
-                  <TextView android:id="@+id/result"
+                      android:text="أرسل للتقييم" />
+                  <TextView android:id="@+id/status"
                       android:layout_width="match_parent" android:layout_height="wrap_content"
-                      android:layout_marginTop="16dp" android:textSize="16sp"
+                      android:layout_marginTop="16dp" android:textSize="15sp"
                       android:textIsSelectable="true" />
               </LinearLayout>
           </ScrollView>
+          EOF
+
+          cat > app/src/main/java/com/example/evaluator/Store.kt <<'EOF'
+          package com.example.evaluator
+
+          import org.json.JSONObject
+
+          object Store {
+              @Volatile var pending: JSONObject? = null
+              @Volatile var result: JSONObject? = null
+              @Volatile var status: String = "متوقف"
+              @Volatile var publicUrl: String = ""
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/evaluator/McpServer.kt <<'EOF'
+          package com.example.evaluator
+
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.ByteArrayOutputStream
+          import java.io.InputStream
+          import java.io.OutputStream
+          import java.net.InetAddress
+          import java.net.ServerSocket
+          import java.net.Socket
+
+          class McpServer(private val port: Int, private val secret: String) {
+              private var ss: ServerSocket? = null
+
+              fun start() {
+                  val sock = ServerSocket(port, 50, InetAddress.getByName("127.0.0.1"))
+                  ss = sock
+                  Thread {
+                      while (!sock.isClosed) {
+                          try {
+                              val c = sock.accept()
+                              Thread { handle(c) }.start()
+                          } catch (e: Exception) {
+                              break
+                          }
+                      }
+                  }.start()
+              }
+
+              fun stop() {
+                  ss?.close()
+              }
+
+              private fun handle(c: Socket) {
+                  c.use { sock ->
+                      val inp = sock.getInputStream()
+                      val head = readHead(inp)
+                      val lines = head.split("\r\n")
+                      val parts = lines[0].split(" ")
+                      val method = parts.getOrElse(0) { "" }
+                      val path = parts.getOrElse(1) { "" }
+                      val len = lines.drop(1)
+                          .firstOrNull { it.lowercase().startsWith("content-length:") }
+                          ?.substringAfter(":")?.trim()?.toIntOrNull() ?: 0
+                      val body = ByteArray(len)
+                      var got = 0
+                      while (got < len) {
+                          val n = inp.read(body, got, len - got)
+                          if (n < 0) break
+                          got += n
+                      }
+                      val text = String(body, 0, got, Charsets.UTF_8)
+                      val (code, resp) =
+                          if (method == "POST" && path == "/$secret/mcp") rpc(text)
+                          else Pair(404, "")
+                      send(sock.getOutputStream(), code, resp)
+                  }
+              }
+
+              private fun readHead(inp: InputStream): String {
+                  val buf = ByteArrayOutputStream()
+                  var last = 0
+                  while (true) {
+                      val b = inp.read()
+                      if (b < 0) break
+                      buf.write(b)
+                      last = (last shl 8) or b
+                      if (last == 0x0D0A0D0A) break
+                  }
+                  return buf.toString(Charsets.ISO_8859_1.name())
+              }
+
+              private fun send(out: OutputStream, code: Int, body: String) {
+                  val bytes = body.toByteArray(Charsets.UTF_8)
+                  val reason = when (code) {
+                      200 -> "OK"
+                      202 -> "Accepted"
+                      400 -> "Bad Request"
+                      else -> "Not Found"
+                  }
+                  val head = "HTTP/1.1 $code $reason\r\n" +
+                          "Content-Type: application/json\r\n" +
+                          "Content-Length: ${bytes.size}\r\n" +
+                          "Connection: close\r\n\r\n"
+                  out.write(head.toByteArray(Charsets.ISO_8859_1))
+                  out.write(bytes)
+                  out.flush()
+              }
+
+              private fun rpc(text: String): Pair<Int, String> {
+                  val req = try {
+                      JSONObject(text)
+                  } catch (e: Exception) {
+                      return Pair(400, "")
+                  }
+                  if (!req.has("id")) return Pair(202, "")
+                  val id = req.get("id")
+                  val params = req.optJSONObject("params") ?: JSONObject()
+                  val out = JSONObject().put("jsonrpc", "2.0").put("id", id)
+                  when (req.optString("method")) {
+                      "initialize" -> out.put("result", JSONObject()
+                          .put("protocolVersion", "2025-06-18")
+                          .put("capabilities", JSONObject().put("tools", JSONObject()))
+                          .put("serverInfo", JSONObject().put("name", "claude-evaluator").put("version", "1.0")))
+                      "ping" -> out.put("result", JSONObject())
+                      "tools/list" -> out.put("result", JSONObject().put("tools", tools()))
+                      "tools/call" -> out.put("result", call(
+                          params.optString("name"),
+                          params.optJSONObject("arguments") ?: JSONObject()
+                      ))
+                      else -> out.put("error", JSONObject().put("code", -32601).put("message", "method not found"))
+                  }
+                  return Pair(200, out.toString())
+              }
+
+              private fun tools(): JSONArray {
+                  val arr = JSONArray()
+                  arr.put(JSONObject()
+                      .put("name", "get_pending_reply")
+                      .put("description", "يعيد الرد الذي أرسله المستخدم من التطبيق وينتظر التقييم. استدعِه أولاً.")
+                      .put("inputSchema", JSONObject().put("type", "object").put("properties", JSONObject())))
+                  arr.put(JSONObject()
+                      .put("name", "publish_evaluation")
+                      .put("description", "يرسل نتيجة تقييمك إلى التطبيق. استخدم معرّف الرد من get_pending_reply.")
+                      .put("inputSchema", JSONObject()
+                          .put("type", "object")
+                          .put("properties", JSONObject()
+                              .put("request_id", JSONObject().put("type", "string"))
+                              .put("accuracy", JSONObject().put("type", "integer"))
+                              .put("clarity", JSONObject().put("type", "integer"))
+                              .put("helpfulness", JSONObject().put("type", "integer"))
+                              .put("tone", JSONObject().put("type", "integer"))
+                              .put("summary", JSONObject().put("type", "string")))
+                          .put("required", JSONArray(listOf(
+                              "request_id", "accuracy", "clarity", "helpfulness", "tone", "summary"
+                          )))))
+                  return arr
+              }
+
+              private fun call(name: String, args: JSONObject): JSONObject {
+                  val text: String = when (name) {
+                      "get_pending_reply" -> Store.pending?.toString() ?: "لا يوجد رد بانتظار التقييم."
+                      "publish_evaluation" -> {
+                          val p = Store.pending
+                          if (p == null || p.optString("id") != args.optString("request_id")) {
+                              "المعرّف لا يطابق الرد الحالي."
+                          } else {
+                              Store.result = JSONObject()
+                                  .put("id", p.optString("id"))
+                                  .put("accuracy", args.optInt("accuracy"))
+                                  .put("clarity", args.optInt("clarity"))
+                                  .put("helpfulness", args.optInt("helpfulness"))
+                                  .put("tone", args.optInt("tone"))
+                                  .put("summary", args.optString("summary"))
+                              "تم إرسال التقييم إلى التطبيق."
+                          }
+                      }
+                      else -> "أداة غير معروفة."
+                  }
+                  return JSONObject().put("content",
+                      JSONArray().put(JSONObject().put("type", "text").put("text", text)))
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/evaluator/TunnelService.kt <<'EOF'
+          package com.example.evaluator
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Intent
+          import android.os.IBinder
+          import java.io.File
+
+          class TunnelService : Service() {
+              private var proc: Process? = null
+              private var server: McpServer? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (proc != null) return START_STICKY
+                  val secret = intent?.getStringExtra("secret") ?: return START_NOT_STICKY
+
+                  val chId = "tunnel"
+                  getSystemService(NotificationManager::class.java).createNotificationChannel(
+                      NotificationChannel(chId, "Claude Evaluator", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  val n = Notification.Builder(this, chId)
+                      .setContentTitle("مقيّم Claude يعمل")
+                      .setContentText("الخادم والنفق يعملان في الخلفية")
+                      .setSmallIcon(android.R.drawable.stat_notify_sync)
+                      .build()
+                  startForeground(1, n)
+
+                  Store.status = "جارٍ التشغيل..."
+                  Store.publicUrl = ""
+                  Store.result = null
+                  server = McpServer(8080, secret).also { it.start() }
+
+                  val bin = File(applicationInfo.nativeLibraryDir, "libcloudflared.so")
+                  val pb = ProcessBuilder(
+                      bin.absolutePath, "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:8080"
+                  ).redirectErrorStream(true)
+                  pb.environment()["HOME"] = filesDir.absolutePath
+                  proc = pb.start()
+
+                  Thread {
+                      val re = Regex("https://[a-zA-Z0-9-]+\\.trycloudflare\\.com")
+                      proc?.inputStream?.bufferedReader()?.forEachLine { line ->
+                          if (Store.publicUrl.isEmpty()) {
+                              re.find(line)?.let {
+                                  Store.publicUrl = it.value
+                                  Store.status = "يعمل"
+                              }
+                          }
+                      }
+                      if (Store.publicUrl.isEmpty()) Store.status = "فشل بدء النفق"
+                  }.start()
+
+                  return START_STICKY
+              }
+
+              override fun onDestroy() {
+                  proc?.destroy()
+                  proc = null
+                  server?.stop()
+                  server = null
+                  Store.publicUrl = ""
+                  Store.status = "متوقف"
+                  super.onDestroy()
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+          }
           EOF
 
           cat > app/src/main/java/com/example/evaluator/MainActivity.kt <<'EOF'
           package com.example.evaluator
 
           import android.app.Activity
+          import android.content.ClipData
+          import android.content.ClipboardManager
+          import android.content.Context
+          import android.content.Intent
           import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
           import android.widget.Button
           import android.widget.EditText
           import android.widget.TextView
+          import android.widget.Toast
           import org.json.JSONObject
-          import java.net.HttpURLConnection
-          import java.net.URL
+          import java.util.UUID
 
           class MainActivity : Activity() {
 
-              private val prefs by lazy { getSharedPreferences("settings", MODE_PRIVATE) }
+              private val prefs by lazy { getSharedPreferences("cfg", MODE_PRIVATE) }
+              private val handler = Handler(Looper.getMainLooper())
+              private lateinit var status: TextView
+
+              private val ticker = object : Runnable {
+                  override fun run() {
+                      refresh()
+                      handler.postDelayed(this, 1000)
+                  }
+              }
+
+              private fun secret(): String {
+                  val saved = prefs.getString("secret", null)
+                  if (saved != null) return saved
+                  val s = UUID.randomUUID().toString().replace("-", "")
+                  prefs.edit().putString("secret", s).apply()
+                  return s
+              }
+
+              private fun connectorUrl(): String = "${Store.publicUrl}/${secret()}/mcp"
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   setContentView(R.layout.activity_main)
 
-                  val server = findViewById<EditText>(R.id.server)
-                  val token = findViewById<EditText>(R.id.token)
+                  status = findViewById(R.id.status)
                   val question = findViewById<EditText>(R.id.question)
                   val reply = findViewById<EditText>(R.id.reply)
-                  val button = findViewById<Button>(R.id.btnSend)
-                  val result = findViewById<TextView>(R.id.result)
 
-                  server.setText(prefs.getString("server", ""))
-                  token.setText(prefs.getString("token", ""))
-
-                  fun show(text: String) = runOnUiThread {
-                      result.text = text
-                      button.isEnabled = true
+                  findViewById<Button>(R.id.btnStart).setOnClickListener {
+                      val i = Intent(this, TunnelService::class.java).putExtra("secret", secret())
+                      startForegroundService(i)
                   }
 
-                  button.setOnClickListener {
-                      val base = server.text.toString().trim().trimEnd('/')
-                      val tk = token.text.toString().trim()
-                      val q = question.text.toString().trim()
-                      val text = reply.text.toString().trim()
+                  findViewById<Button>(R.id.btnStop).setOnClickListener {
+                      stopService(Intent(this, TunnelService::class.java))
+                  }
 
-                      if (base.isEmpty() || text.isEmpty()) {
-                          result.text = "أدخل رابط الخادم والرد أولاً."
+                  findViewById<Button>(R.id.btnCopy).setOnClickListener {
+                      if (Store.publicUrl.isEmpty()) {
+                          Toast.makeText(this, "الخادم غير جاهز بعد", Toast.LENGTH_SHORT).show()
+                      } else {
+                          val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                          cm.setPrimaryClip(ClipData.newPlainText("connector", connectorUrl()))
+                          Toast.makeText(this, "تم نسخ الرابط", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+
+                  findViewById<Button>(R.id.btnSend).setOnClickListener {
+                      val text = reply.text.toString().trim()
+                      if (text.isEmpty()) {
+                          Toast.makeText(this, "الصق الرد أولاً", Toast.LENGTH_SHORT).show()
                           return@setOnClickListener
                       }
-
-                      prefs.edit().putString("server", base).putString("token", tk).apply()
-                      button.isEnabled = false
-                      result.text = "جارٍ الإرسال إلى المحادثة..."
-
-                      Thread {
-                          try {
-                              val body = JSONObject().put("reply", text).put("question", q).toString()
-                              val id = JSONObject(http("POST", "$base/submit", tk, body)).getString("id")
-                              runOnUiThread { result.text = "أُرسل. بانتظار تقييم المحادثة..." }
-
-                              repeat(100) {
-                                  Thread.sleep(3000)
-                                  val r = JSONObject(http("GET", "$base/result", tk, null))
-                                  if (r.optString("status") == "done" && r.optString("id") == id) {
-                                      show("الدقة: ${r.optInt("accuracy")}/10\n" +
-                                              "الوضوح: ${r.optInt("clarity")}/10\n" +
-                                              "الفائدة: ${r.optInt("helpfulness")}/10\n" +
-                                              "الأسلوب: ${r.optInt("tone")}/10\n\n" +
-                                              r.optString("summary"))
-                                      return@Thread
-                                  }
-                              }
-                              show("انتهت المهلة. تأكد أن المحادثة قيّمت الرد.")
-                          } catch (e: Exception) {
-                              show("خطأ: ${e.message}")
-                          }
-                      }.start()
+                      Store.result = null
+                      Store.pending = JSONObject()
+                          .put("id", UUID.randomUUID().toString().take(8))
+                          .put("reply", text)
+                          .put("question", question.text.toString().trim())
+                      reply.setText("")
                   }
               }
 
-              private fun http(method: String, url: String, token: String, body: String?): String {
-                  val c = (URL(url).openConnection() as HttpURLConnection).apply {
-                      requestMethod = method
-                      connectTimeout = 20000
-                      readTimeout = 30000
-                      setRequestProperty("Content-Type", "application/json")
-                      if (token.isNotEmpty()) setRequestProperty("x-token", token)
-                      if (body != null) {
-                          doOutput = true
-                          outputStream.use { it.write(body.toByteArray()) }
-                      }
+              override fun onResume() {
+                  super.onResume()
+                  handler.post(ticker)
+              }
+
+              override fun onPause() {
+                  super.onPause()
+                  handler.removeCallbacks(ticker)
+              }
+
+              private fun refresh() {
+                  val sb = StringBuilder()
+                  sb.append("الحالة: ").append(Store.status).append("\n\n")
+                  if (Store.publicUrl.isNotEmpty()) {
+                      sb.append("رابط المحادثة (Connector):\n").append(connectorUrl()).append("\n\n")
                   }
-                  val code = c.responseCode
-                  val stream = if (code in 200..299) c.inputStream else c.errorStream
-                  val text = stream.bufferedReader().use { it.readText() }
-                  if (code !in 200..299) throw Exception("HTTP $code: $text")
-                  return text
+                  val r = Store.result
+                  if (r != null) {
+                      sb.append("الدقة: ${r.optInt("accuracy")}/10\n")
+                      sb.append("الوضوح: ${r.optInt("clarity")}/10\n")
+                      sb.append("الفائدة: ${r.optInt("helpfulness")}/10\n")
+                      sb.append("الأسلوب: ${r.optInt("tone")}/10\n\n")
+                      sb.append(r.optString("summary"))
+                  } else if (Store.pending != null) {
+                      sb.append("تم الإرسال، بانتظار تقييم Claude...")
+                  }
+                  status.text = sb.toString()
               }
           }
           EOF
