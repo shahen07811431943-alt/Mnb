@@ -149,8 +149,7 @@ jobs:
                       android:text="أرسل للتقييم" />
                   <TextView android:id="@+id/status"
                       android:layout_width="match_parent" android:layout_height="wrap_content"
-                      android:layout_marginTop="16dp" android:textSize="15sp"
-                      android:textIsSelectable="true" />
+                      android:layout_marginTop="16dp" android:textSize="13sp" />
               </LinearLayout>
           </ScrollView>
           EOF
@@ -165,6 +164,7 @@ jobs:
               @Volatile var result: JSONObject? = null
               @Volatile var status: String = "متوقف"
               @Volatile var publicUrl: String = ""
+              @Volatile var log: String = ""
           }
           EOF
 
@@ -367,25 +367,32 @@ jobs:
                   Store.status = "جارٍ التشغيل..."
                   Store.publicUrl = ""
                   Store.result = null
+                  Store.log = "بدء الخادم المحلي على 127.0.0.1:8080\n"
                   server = McpServer(8080, secret).also { it.start() }
 
                   val bin = File(applicationInfo.nativeLibraryDir, "libcloudflared.so")
+                  Store.log += "المسار: ${bin.absolutePath}\nexists=${bin.exists()}\n"
                   val pb = ProcessBuilder(
                       bin.absolutePath, "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:8080"
                   ).redirectErrorStream(true)
                   pb.environment()["HOME"] = filesDir.absolutePath
                   proc = pb.start()
+                  Store.log += "تم تشغيل cloudflared\n"
 
                   Thread {
-                      val re = Regex("https://[a-zA-Z0-9-]+\\.trycloudflare\\.com")
+                      val re = Regex("https://[a-z0-9-]+\\.trycloudflare\\.com")
                       proc?.inputStream?.bufferedReader()?.forEachLine { line ->
+                          Store.log = (Store.log + line + "\n").takeLast(6000)
                           if (Store.publicUrl.isEmpty()) {
-                              re.find(line)?.let {
-                                  Store.publicUrl = it.value
-                                  Store.status = "يعمل"
-                              }
+                              re.findAll(line).map { it.value }
+                                  .firstOrNull { !it.startsWith("https://api.") }
+                                  ?.let {
+                                      Store.publicUrl = it
+                                      Store.status = "يعمل"
+                                  }
                           }
                       }
+                      Store.log += "\n[انتهت عملية cloudflared]\n"
                       if (Store.publicUrl.isEmpty()) Store.status = "فشل بدء النفق"
                   }.start()
 
@@ -447,6 +454,16 @@ jobs:
 
               private fun connectorUrl(): String = "${Store.publicUrl}/${secret()}/mcp"
 
+              private fun copyConnector() {
+                  if (Store.publicUrl.isEmpty()) {
+                      Toast.makeText(this, "لم يُلتقط رابط بعد، انظر السجل", Toast.LENGTH_SHORT).show()
+                  } else {
+                      val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                      cm.setPrimaryClip(ClipData.newPlainText("connector", connectorUrl()))
+                      Toast.makeText(this, "تم نسخ الرابط", Toast.LENGTH_SHORT).show()
+                  }
+              }
+
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   setContentView(R.layout.activity_main)
@@ -454,6 +471,8 @@ jobs:
                   status = findViewById(R.id.status)
                   val question = findViewById<EditText>(R.id.question)
                   val reply = findViewById<EditText>(R.id.reply)
+
+                  status.setOnClickListener { copyConnector() }
 
                   findViewById<Button>(R.id.btnStart).setOnClickListener {
                       val i = Intent(this, TunnelService::class.java).putExtra("secret", secret())
@@ -464,15 +483,7 @@ jobs:
                       stopService(Intent(this, TunnelService::class.java))
                   }
 
-                  findViewById<Button>(R.id.btnCopy).setOnClickListener {
-                      if (Store.publicUrl.isEmpty()) {
-                          Toast.makeText(this, "الخادم غير جاهز بعد", Toast.LENGTH_SHORT).show()
-                      } else {
-                          val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                          cm.setPrimaryClip(ClipData.newPlainText("connector", connectorUrl()))
-                          Toast.makeText(this, "تم نسخ الرابط", Toast.LENGTH_SHORT).show()
-                      }
-                  }
+                  findViewById<Button>(R.id.btnCopy).setOnClickListener { copyConnector() }
 
                   findViewById<Button>(R.id.btnSend).setOnClickListener {
                       val text = reply.text.toString().trim()
@@ -503,7 +514,8 @@ jobs:
                   val sb = StringBuilder()
                   sb.append("الحالة: ").append(Store.status).append("\n\n")
                   if (Store.publicUrl.isNotEmpty()) {
-                      sb.append("رابط المحادثة (Connector):\n").append(connectorUrl()).append("\n\n")
+                      sb.append("رابط المحادثة (اضغط الحالة للنسخ):\n")
+                          .append(connectorUrl()).append("\n\n")
                   }
                   val r = Store.result
                   if (r != null) {
@@ -511,10 +523,11 @@ jobs:
                       sb.append("الوضوح: ${r.optInt("clarity")}/10\n")
                       sb.append("الفائدة: ${r.optInt("helpfulness")}/10\n")
                       sb.append("الأسلوب: ${r.optInt("tone")}/10\n\n")
-                      sb.append(r.optString("summary"))
+                      sb.append(r.optString("summary")).append("\n\n")
                   } else if (Store.pending != null) {
-                      sb.append("تم الإرسال، بانتظار تقييم Claude...")
+                      sb.append("تم الإرسال، بانتظار تقييم Claude...\n\n")
                   }
+                  sb.append("--- سجل النفق ---\n").append(Store.log)
                   status.text = sb.toString()
               }
           }
