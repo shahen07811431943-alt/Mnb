@@ -1,0 +1,698 @@
+name: Build UI Hand APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Generate Android project files
+        run: |
+          set -e
+          rm -rf app gradle build settings.gradle.kts build.gradle.kts gradlew gradlew.bat
+
+          mkdir -p app/src/main/java/com/shahen/uihand
+          mkdir -p app/src/main/res/xml
+          mkdir -p app/src/main/res/layout
+          mkdir -p app/src/main/res/values
+          mkdir -p gradle/wrapper
+
+          cat <<'EOF' > settings.gradle.kts
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "ShahenUiHand"
+          include(":app")
+          EOF
+
+          cat <<'EOF' > build.gradle.kts
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+
+          cat <<'EOF' > gradle/wrapper/gradle-wrapper.properties
+          distributionBase=GRADLE_USER_HOME
+          distributionPath=wrapper/dists
+          distributionUrl=https\://services.gradle.org/distributions/gradle-8.7-bin.zip
+          zipStoreBase=GRADLE_USER_HOME
+          zipStorePath=wrapper/dists
+          EOF
+
+          cat <<'EOF' > app/build.gradle.kts
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.shahen.uihand"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.shahen.uihand"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                      proguardFiles(
+                          getDefaultProguardFile("proguard-android-optimize.txt"),
+                          "proguard-rules.pro"
+                      )
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("com.google.android.material:material:1.12.0")
+              implementation("androidx.constraintlayout:constraintlayout:2.1.4")
+          }
+          EOF
+
+          cat <<'EOF' > app/proguard-rules.pro
+          # Keep default rules
+          EOF
+
+          cat <<'EOF' > app/src/main/res/values/strings.xml
+          <resources>
+              <string name="app_name">Shahen UI Hand</string>
+              <string name="accessibility_service_description">خدمة اليد المنفّذة لقراءة عناصر الشاشة وتنفيذ أوامر النقر والكتابة والتمرير والرجوع مباشرة.</string>
+          </resources>
+          EOF
+
+          cat <<'EOF' > app/src/main/res/values/themes.xml
+          <resources xmlns:tools="http://schemas.android.com/tools">
+              <style name="Theme.ShahenUiHand" parent="Theme.Material3.DayNight.NoActionBar">
+                  <item name="colorPrimary">#0F766E</item>
+              </style>
+          </resources>
+          EOF
+
+          cat <<'EOF' > app/src/main/res/xml/accessibility_service_config.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows"
+              android:canPerformGestures="true"
+              android:canRetrieveWindowContent="true"
+              android:description="@string/accessibility_service_description"
+              android:notificationTimeout="100"
+              android:settingsActivity="com.shahen.uihand.MainActivity" />
+          EOF
+
+          cat <<'EOF' > app/src/main/res/layout/activity_main.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:padding="16dp">
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:orientation="vertical">
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="Shahen UI Hand (اليد المنفّذة)"
+                      android:textSize="22sp"
+                      android:textStyle="bold"
+                      android:layout_marginBottom="8dp" />
+
+                  <TextView
+                      android:id="@+id/tvServiceStatus"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="حالة الخدمة: غير مفعلة"
+                      android:textSize="15sp"
+                      android:layout_marginBottom="12dp" />
+
+                  <Button
+                      android:id="@+id/btnOpenAccessibility"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="1. فتح إعدادات إمكانية الوصول"
+                      android:layout_marginBottom="12dp" />
+
+                  <Button
+                      android:id="@+id/btnDumpScreen"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="2. قراءة ونسخ عناصر الشاشة"
+                      android:layout_marginBottom="12dp" />
+
+                  <EditText
+                      android:id="@+id/etNodeId"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:hint="رقم العنصر id (مثال: 3)"
+                      android:inputType="number"
+                      android:layout_marginBottom="8dp" />
+
+                  <Button
+                      android:id="@+id/btnClickId"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="نقر على العنصر بالرقم (id)"
+                      android:layout_marginBottom="12dp" />
+
+                  <EditText
+                      android:id="@+id/etTextInput"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:hint="النص المراد كتابته في العنصر المحدد (id)"
+                      android:inputType="text"
+                      android:layout_marginBottom="8dp" />
+
+                  <Button
+                      android:id="@+id/btnSetText"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="كتابة النص داخل العنصر (id)"
+                      android:layout_marginBottom="12dp" />
+
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:orientation="horizontal"
+                      android:layout_marginBottom="8dp">
+
+                      <EditText
+                          android:id="@+id/etTapX"
+                          android:layout_width="0dp"
+                          android:layout_height="wrap_content"
+                          android:layout_weight="1"
+                          android:hint="إحداثي X"
+                          android:inputType="numberDecimal"
+                          android:layout_marginEnd="6dp" />
+
+                      <EditText
+                          android:id="@+id/etTapY"
+                          android:layout_width="0dp"
+                          android:layout_height="wrap_content"
+                          android:layout_weight="1"
+                          android:hint="إحداثي Y"
+                          android:inputType="numberDecimal"
+                          android:layout_marginStart="6dp" />
+                  </LinearLayout>
+
+                  <Button
+                      android:id="@+id/btnTapXY"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="لمس الإحداثيات (X, Y)"
+                      android:layout_marginBottom="12dp" />
+
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:orientation="horizontal"
+                      android:layout_marginBottom="12dp">
+
+                      <Button
+                          android:id="@+id/btnScrollDown"
+                          android:layout_width="0dp"
+                          android:layout_height="wrap_content"
+                          android:layout_weight="1"
+                          android:text="تمرير للأسفل"
+                          android:layout_marginEnd="6dp" />
+
+                      <Button
+                          android:id="@+id/btnBack"
+                          android:layout_width="0dp"
+                          android:layout_height="wrap_content"
+                          android:layout_weight="1"
+                          android:text="رجوع للخلف"
+                          android:layout_marginStart="6dp" />
+                  </LinearLayout>
+
+                  <EditText
+                      android:id="@+id/etCommandLine"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:hint="أمر نصي مباشر: click:3 أو text:3:مرحبا أو tap:500:900 أو scroll أو back"
+                      android:inputType="text"
+                      android:layout_marginBottom="8dp" />
+
+                  <Button
+                      android:id="@+id/btnRunLineCommand"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="تنفيذ الأمر النصي"
+                      android:layout_marginBottom="12dp" />
+
+                  <TextView
+                      android:id="@+id/tvLog"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:background="#111827"
+                      android:textColor="#E5E7EB"
+                      android:padding="12dp"
+                      android:textSize="13sp"
+                      android:textIsSelectable="true"
+                      android:text="السجل جاهز..." />
+              </LinearLayout>
+          </ScrollView>
+          EOF
+
+          cat <<'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <application
+                  android:allowBackup="true"
+                  android:label="@string/app_name"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.ShahenUiHand">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".HandAccessibilityService"
+                      android:exported="false"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_service_config" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat <<'EOF' > app/src/main/java/com/shahen/uihand/HandAccessibilityService.kt
+          package com.shahen.uihand
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.graphics.Path
+          import android.graphics.Rect
+          import android.os.Bundle
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
+
+          data class ScreenNodeItem(
+              val id: Int,
+              val text: String,
+              val viewId: String,
+              val className: String,
+              val clickable: Boolean,
+              val editable: Boolean,
+              val bounds: Rect,
+              val node: AccessibilityNodeInfo
+          )
+
+          class HandAccessibilityService : AccessibilityService() {
+
+              companion object {
+                  @Volatile
+                  var instance: HandAccessibilityService? = null
+
+                  @Volatile
+                  var onLogCallback: ((String) -> Unit)? = null
+
+                  fun log(msg: String) {
+                      onLogCallback?.invoke(msg)
+                  }
+              }
+
+              private var cachedNodes: List<ScreenNodeItem> = emptyList()
+
+              override fun onServiceConnected() {
+                  super.onServiceConnected()
+                  instance = this
+                  log("تم تفعيل خدمة اليد المنفّذة (HandAccessibilityService).")
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+                  // جاهز لمراقبة أحداث النوافذ عند الحاجة
+              }
+
+              override fun onInterrupt() {
+                  log("تمت مقاطعة خدمة اليد.")
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  if (instance == this) {
+                      instance = null
+                  }
+              }
+
+              fun collectScreenNodes(): List<ScreenNodeItem> {
+                  val root = rootInActiveWindow ?: return emptyList()
+                  val list = mutableListOf<ScreenNodeItem>()
+                  var index = 0
+
+                  fun walk(node: AccessibilityNodeInfo?) {
+                      if (node == null) return
+                      val label = (node.text?.toString()
+                          ?: node.contentDescription?.toString()
+                          ?: "").trim()
+                      val resId = node.viewIdResourceName?.substringAfterLast('/') ?: ""
+                      val rect = Rect()
+                      node.getBoundsInScreen(rect)
+
+                      if (label.isNotEmpty() || resId.isNotEmpty() || node.isClickable || node.isEditable) {
+                          list.add(
+                              ScreenNodeItem(
+                                  id = index++,
+                                  text = label,
+                                  viewId = resId,
+                                  className = node.className?.toString()?.substringAfterLast('.') ?: "View",
+                                  clickable = node.isClickable,
+                                  editable = node.isEditable,
+                                  bounds = rect,
+                                  node = node
+                              )
+                          )
+                      }
+
+                      for (i in 0 until node.childCount) {
+                          walk(node.getChild(i))
+                      }
+                  }
+
+                  walk(root)
+                  cachedNodes = list
+                  return list
+              }
+
+              fun formatNodesText(nodes: List<ScreenNodeItem>): String {
+                  if (nodes.isEmpty()) return "لا توجد عناصر مقروءة حالياً."
+                  return nodes.take(80).joinToString("\n") { n ->
+                      "id=${n.id} | text=\"${n.text}\" | resId=\"${n.viewId}\" | type=${n.className} | click=${n.clickable} | edit=${n.editable} | x=${n.bounds.centerX()},y=${n.bounds.centerY()}"
+                  }
+              }
+
+              fun clickNodeById(id: Int): Boolean {
+                  val target = cachedNodes.firstOrNull { it.id == id } ?: return false
+                  if (target.node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                      return true
+                  }
+                  return tapAt(target.bounds.centerX().toFloat(), target.bounds.centerY().toFloat())
+              }
+
+              fun setTextById(id: Int, text: String): Boolean {
+                  val target = cachedNodes.firstOrNull { it.id == id } ?: return false
+                  target.node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                  val args = Bundle().apply {
+                      putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+                  }
+                  return target.node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+              }
+
+              fun tapAt(x: Float, y: Float): Boolean {
+                  val path = Path().apply { moveTo(x, y) }
+                  val gesture = GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(path, 0L, 60L))
+                      .build()
+                  return dispatchGesture(gesture, null, null)
+              }
+
+              fun scrollDown(): Boolean {
+                  val metrics = resources.displayMetrics
+                  val x = metrics.widthPixels / 2f
+                  val startY = metrics.heightPixels * 0.72f
+                  val endY = metrics.heightPixels * 0.28f
+                  val path = Path().apply {
+                      moveTo(x, startY)
+                      lineTo(x, endY)
+                  }
+                  val gesture = GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(path, 0L, 250L))
+                      .build()
+                  return dispatchGesture(gesture, null, null)
+              }
+
+              fun goBack(): Boolean {
+                  return performGlobalAction(GLOBAL_ACTION_BACK)
+              }
+          }
+          EOF
+
+          cat <<'EOF' > app/src/main/java/com/shahen/uihand/MainActivity.kt
+          package com.shahen.uihand
+
+          import android.content.ClipData
+          import android.content.ClipboardManager
+          import android.content.Intent
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.TextView
+          import androidx.appcompat.app.AppCompatActivity
+
+          class MainActivity : AppCompatActivity() {
+
+              private lateinit var tvServiceStatus: TextView
+              private lateinit var etNodeId: EditText
+              private lateinit var etTextInput: EditText
+              private lateinit var etTapX: EditText
+              private lateinit var etTapY: EditText
+              private lateinit var etCommandLine: EditText
+              private lateinit var tvLog: TextView
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+
+                  tvServiceStatus = findViewById(R.id.tvServiceStatus)
+                  etNodeId = findViewById(R.id.etNodeId)
+                  etTextInput = findViewById(R.id.etTextInput)
+                  etTapX = findViewById(R.id.etTapX)
+                  etTapY = findViewById(R.id.etTapY)
+                  etCommandLine = findViewById(R.id.etCommandLine)
+                  tvLog = findViewById(R.id.tvLog)
+
+                  HandAccessibilityService.onLogCallback = { line ->
+                      runOnUiThread { appendLog(line) }
+                  }
+
+                  findViewById<Button>(R.id.btnOpenAccessibility).setOnClickListener {
+                      startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                  }
+
+                  findViewById<Button>(R.id.btnDumpScreen).setOnClickListener {
+                      val service = requireService() ?: return@setOnClickListener
+                      val nodes = service.collectScreenNodes()
+                      val dumped = service.formatNodesText(nodes)
+                      copyToClipboard(dumped)
+                      appendLog("تم نسخ ${nodes.size} عنصراً إلى الحافظة:\n$dumped")
+                  }
+
+                  findViewById<Button>(R.id.btnClickId).setOnClickListener {
+                      val service = requireService() ?: return@setOnUiThread
+                      val id = etNodeId.text.toString().trim().toIntOrNull()
+                      if (id == null) {
+                          appendLog("أدخل رقم id صحيحاً أولاً.")
+                          return@setOnClickListener
+                      }
+                      val ok = service.clickNodeById(id)
+                      appendLog("نقر على id=$id: ${if (ok) "نجح" else "فشل"}")
+                  }
+
+                  findViewById<Button>(R.id.btnSetText).setOnClickListener {
+                      val service = requireService() ?: return@setOnClickListener
+                      val id = etNodeId.text.toString().trim().toIntOrNull()
+                      val value = etTextInput.text.toString()
+                      if (id == null) {
+                          appendLog("أدخل رقم id صحيحاً أولاً.")
+                          return@setOnClickListener
+                      }
+                      val ok = service.setTextById(id, value)
+                      appendLog("كتابة نص في id=$id: ${if (ok) "نجح" else "فشل"}")
+                  }
+
+                  findViewById<Button>(R.id.btnTapXY).setOnClickListener {
+                      val service = requireService() ?: return@setOnClickListener
+                      val x = etTapX.text.toString().trim().toFloatOrNull()
+                      val y = etTapY.text.toString().trim().toFloatOrNull()
+                      if (x == null || y == null) {
+                          appendLog("أدخل إحداثيي X و Y بشكل صحيح.")
+                          return@setOnClickListener
+                      }
+                      val ok = service.tapAt(x, y)
+                      appendLog("لمس ($x, $y): ${if (ok) "نجح" else "فشل"}")
+                  }
+
+                  findViewById<Button>(R.id.btnScrollDown).setOnClickListener {
+                      val service = requireService() ?: return@setOnClickListener
+                      val ok = service.scrollDown()
+                      appendLog("تمرير للأسفل: ${if (ok) "نجح" else "فشل"}")
+                  }
+
+                  findViewById<Button>(R.id.btnBack).setOnClickListener {
+                      val service = requireService() ?: return@setOnClickListener
+                      val ok = service.goBack()
+                      appendLog("رجوع للخلف: ${if (ok) "نجح" else "فشل"}")
+                  }
+
+                  findViewById<Button>(R.id.btnRunLineCommand).setOnClickListener {
+                      val service = requireService() ?: return@setOnClickListener
+                      val raw = etCommandLine.text.toString().trim()
+                      if (raw.isEmpty()) {
+                          appendLog("اكتب أمراً مثل click:2 أو text:2:hello أو tap:500:800 أو scroll أو back.")
+                          return@setOnClickListener
+                      }
+                      runTextCommand(service, raw)
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  refreshStatus()
+              }
+
+              private fun requireService(): HandAccessibilityService? {
+                  val s = HandAccessibilityService.instance
+                  if (s == null) {
+                      appendLog("الخدمة غير مفعلة. فعّل Shahen UI Hand من إعدادات إمكانية الوصول.")
+                  }
+                  return s
+              }
+
+              private fun runTextCommand(service: HandAccessibilityService, cmd: String) {
+                  val lower = cmd.lowercase()
+                  when {
+                      lower == "scroll" || lower == "scroll_down" -> {
+                          val ok = service.scrollDown()
+                          appendLog("أمر [$cmd]: ${if (ok) "نجح" else "فشل"}")
+                      }
+                      lower == "back" -> {
+                          val ok = service.goBack()
+                          appendLog("أمر [$cmd]: ${if (ok) "نجح" else "فشل"}")
+                      }
+                      lower.startsWith("click:") -> {
+                          val id = cmd.substringAfter(":").trim().toIntOrNull()
+                          if (id == null) {
+                              appendLog("صيغة خاطئة لـ click. استخدم click:3")
+                              return
+                          }
+                          val ok = service.clickNodeById(id)
+                          appendLog("أمر [$cmd]: ${if (ok) "نجح" else "فشل"}")
+                      }
+                      lower.startsWith("tap:") -> {
+                          val parts = cmd.substringAfter(":").split(":")
+                          val x = parts.getOrNull(0)?.trim()?.toFloatOrNull()
+                          val y = parts.getOrNull(1)?.trim()?.toFloatOrNull()
+                          if (x == null || y == null) {
+                              appendLog("صيغة خاطئة لـ tap. استخدم tap:500:900")
+                              return
+                          }
+                          val ok = service.tapAt(x, y)
+                          appendLog("أمر [$cmd]: ${if (ok) "نجح" else "فشل"}")
+                      }
+                      lower.startsWith("text:") -> {
+                          val rest = cmd.substringAfter(":")
+                          val firstColon = rest.indexOf(':')
+                          if (firstColon <= 0) {
+                              appendLog("صيغة خاطئة لـ text. استخدم text:3:النص")
+                              return
+                          }
+                          val id = rest.substring(0, firstColon).trim().toIntOrNull()
+                          val textVal = rest.substring(firstColon + 1)
+                          if (id == null) {
+                              appendLog("رقم id غير صحيح في أمر text.")
+                              return
+                          }
+                          val ok = service.setTextById(id, textVal)
+                          appendLog("أمر [text:$id]: ${if (ok) "نجح" else "فشل"}")
+                      }
+                      else -> appendLog("أمر غير معروف: $cmd")
+                  }
+              }
+
+              private fun copyToClipboard(text: String) {
+                  val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                  cm.setPrimaryClip(ClipData.newPlainText("screen_nodes", text))
+              }
+
+              private fun refreshStatus() {
+                  val active = HandAccessibilityService.instance != null
+                  tvServiceStatus.text = if (active) {
+                      "حالة الخدمة: مفعلة وجاهزة"
+                  } else {
+                      "حالة الخدمة: غير مفعلة"
+                  }
+              }
+
+              private fun appendLog(message: String) {
+                  val current = tvLog.text.toString()
+                  tvLog.text = if (current == "السجل جاهز...") message else "$current\n---\n$message"
+              }
+          }
+          EOF
+
+      - name: Ensure Gradle wrapper jar exists
+        run: |
+          gradle wrapper --gradle-version 8.7
+
+      - name: Build Debug APK
+        run: |
+          ./gradlew assembleDebug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShahenUiHand-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
