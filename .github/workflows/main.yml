@@ -23,6 +23,15 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: 12266719
+          packages: platform-tools build-tools;34.0.0 platforms;android-34
+          accept-android-sdk-licenses: true
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
 
       - name: Generate Android project files
         run: |
@@ -541,7 +550,7 @@ jobs:
                   }
 
                   findViewById<Button>(R.id.btnClickId).setOnClickListener {
-                      val service = requireService() ?: return@setOnUiThread
+                      val service = requireService() ?: return@setOnClickListener
                       val id = etNodeId.text.toString().trim().toIntOrNull()
                       if (id == null) {
                           appendLog("أدخل رقم id صحيحاً أولاً.")
@@ -683,13 +692,9 @@ jobs:
           }
           EOF
 
-      - name: Ensure Gradle wrapper jar exists
-        run: |
-          gradle wrapper --gradle-version 8.7
-
       - name: Build Debug APK
         run: |
-          ./gradlew assembleDebug
+          gradle assembleDebug
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
