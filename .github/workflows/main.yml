@@ -15,83 +15,82 @@ jobs:
         run: |
           mkdir -p server
           cat > server/requirements.txt <<'EOF'
-          mcp>=1.10.0
-          EOF
+mcp>=1.10.0
+EOF
 
           cat > server/server.py <<'EOF'
-          import os
-          import json
-          import uuid
-          from starlette.requests import Request
-          from starlette.responses import JSONResponse
-          from mcp.server.fastmcp import FastMCP
+import os
+import json
+import uuid
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from mcp.server.fastmcp import FastMCP
 
-          TOKEN = os.environ.get("APP_TOKEN", "")
-          state = {"pending": None, "result": None}
+TOKEN = os.environ.get("APP_TOKEN", "")
+state = {"pending": None, "result": None}
 
-          mcp = FastMCP(
-              "claude-evaluator",
-              host="0.0.0.0",
-              port=int(os.environ.get("PORT", "8000")),
-          )
+mcp = FastMCP(
+    "claude-evaluator",
+    host="0.0.0.0",
+    port=int(os.environ.get("PORT", "8000")),
+)
 
-          def authorized(request: Request) -> bool:
-              return not TOKEN or request.headers.get("x-token") == TOKEN
+def authorized(request: Request) -> bool:
+    return not TOKEN or request.headers.get("x-token") == TOKEN
 
-          @mcp.custom_route("/submit", methods=["POST"])
-          async def submit(request: Request):
-              if not authorized(request):
-                  return JSONResponse({"error": "unauthorized"}, status_code=401)
-              data = await request.json()
-              state["pending"] = {
-                  "id": uuid.uuid4().hex[:8],
-                  "reply": data.get("reply", ""),
-                  "question": data.get("question", ""),
-              }
-              state["result"] = None
-              return JSONResponse({"id": state["pending"]["id"]})
+@mcp.custom_route("/submit", methods=["POST"])
+async def submit(request: Request):
+    if not authorized(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    data = await request.json()
+    state["pending"] = {
+        "id": uuid.uuid4().hex[:8],
+        "reply": data.get("reply", ""),
+        "question": data.get("question", ""),
+    }
+    state["result"] = None
+    return JSONResponse({"id": state["pending"]["id"]})
 
-          @mcp.custom_route("/result", methods=["GET"])
-          async def result(request: Request):
-              if not authorized(request):
-                  return JSONResponse({"error": "unauthorized"}, status_code=401)
-              return JSONResponse(state["result"] or {"status": "waiting"})
+@mcp.custom_route("/result", methods=["GET"])
+async def result(request: Request):
+    if not authorized(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    return JSONResponse(state["result"] or {"status": "waiting"})
 
-          @mcp.tool()
-          def get_pending_reply() -> str:
-              """يعيد الرد الذي أرسله التطبيق وينتظر التقييم."""
-              if not state["pending"]:
-                  return "لا يوجد رد بانتظار التقييم."
-              return json.dumps(state["pending"], ensure_ascii=False)
+@mcp.tool()
+def get_pending_reply() -> str:
+    """يعيد الرد الذي أرسله التطبيق وينتظر التقييم."""
+    if not state["pending"]:
+        return "لا يوجد رد بانتظار التقييم."
+    return json.dumps(state["pending"], ensure_ascii=False)
 
-          @mcp.tool()
-          def publish_evaluation(
-              request_id: str,
-              accuracy: int,
-              clarity: int,
-              helpfulness: int,
-              tone: int,
-              summary: str,
-          ) -> str:
-              """يرسل نتيجة تقييمك إلى التطبيق. استخدم معرّف الرد من get_pending_reply."""
-              if not state["pending"] or state["pending"]["id"] != request_id:
-                  return "المعرّف لا يطابق الرد الحالي."
-              state["result"] = {
-                  "status": "done",
-                  "id": request_id,
-                  "accuracy": accuracy,
-                  "clarity": clarity,
-                  "helpfulness": helpfulness,
-                  "tone": tone,
-                  "summary": summary,
-              }
-              return "تم إرسال التقييم إلى التطبيق."
+@mcp.tool()
+def publish_evaluation(
+    request_id: str,
+    accuracy: int,
+    clarity: int,
+    helpfulness: int,
+    tone: int,
+    summary: str,
+) -> str:
+    """يرسل نتيجة تقييمك إلى التطبيق. استخدم معرّف الرد من get_pending_reply."""
+    if not state["pending"] or state["pending"]["id"] != request_id:
+        return "المعرّف لا يطابق الرد الحالي."
+    state["result"] = {
+        "status": "done",
+        "id": request_id,
+        "accuracy": accuracy,
+        "clarity": clarity,
+        "helpfulness": helpfulness,
+        "tone": tone,
+        "summary": summary,
+    }
+    return "تم إرسال التقييم إلى التطبيق."
 
-          if __name__ == "__main__":
-              mcp.run(transport="streamable-http")
-          EOF
+if __name__ == "__main__":
+    mcp.run(transport="streamable-http")
+EOF
 
-          python3 -m pip install -q -r server/requirements.txt
           python3 -m py_compile server/server.py && echo "server syntax OK"
 
       - name: Upload server source
@@ -128,202 +127,199 @@ jobs:
           mkdir -p app/src/main/java/com/example/evaluator app/src/main/res/layout
 
           cat > settings.gradle.kts <<'EOF'
-          pluginManagement {
-              repositories { google(); mavenCentral(); gradlePluginPortal() }
-          }
-          dependencyResolutionManagement {
-              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
-              repositories { google(); mavenCentral() }
-          }
-          rootProject.name = "ClaudeEvaluator"
-          include(":app")
-          EOF
+pluginManagement {
+    repositories { google(); mavenCentral(); gradlePluginPortal() }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories { google(); mavenCentral() }
+}
+rootProject.name = "ClaudeEvaluator"
+include(":app")
+EOF
 
           cat > build.gradle.kts <<'EOF'
-          plugins {
-              id("com.android.application") version "8.3.2" apply false
-              id("org.jetbrains.kotlin.android") version "1.9.22" apply false
-          }
-          EOF
+plugins {
+    id("com.android.application") version "8.3.2" apply false
+    id("org.jetbrains.kotlin.android") version "1.9.22" apply false
+}
+EOF
 
           cat > gradle.properties <<'EOF'
-          org.gradle.jvmargs=-Xmx2g
-          android.useAndroidX=true
-          EOF
+org.gradle.jvmargs=-Xmx2g
+android.useAndroidX=true
+EOF
 
           cat > app/build.gradle.kts <<'EOF'
-          plugins {
-              id("com.android.application")
-              id("org.jetbrains.kotlin.android")
-          }
-          android {
-              namespace = "com.example.evaluator"
-              compileSdk = 34
-              defaultConfig {
-                  applicationId = "com.example.evaluator"
-                  minSdk = 24
-                  targetSdk = 34
-                  versionCode = 1
-                  versionName = "1.0"
-              }
-              compileOptions {
-                  sourceCompatibility = JavaVersion.VERSION_17
-                  targetCompatibility = JavaVersion.VERSION_17
-              }
-              kotlinOptions { jvmTarget = "17" }
-          }
-          EOF
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+android {
+    namespace = "com.example.evaluator"
+    compileSdk = 34
+    defaultConfig {
+        applicationId = "com.example.evaluator"
+        minSdk = 24
+        targetSdk = 34
+        versionCode = 1
+        versionName = "1.0"
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = "17" }
+}
+EOF
 
           cat > app/src/main/AndroidManifest.xml <<'EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-              <uses-permission android:name="android.permission.INTERNET" />
-              <application
-                  android:label="مقيّم Claude"
-                  android:supportsRtl="true"
-                  android:theme="@android:style/Theme.Material.Light.DarkActionBar">
-                  <activity android:name=".MainActivity" android:exported="true">
-                      <intent-filter>
-                          <action android:name="android.intent.action.MAIN" />
-                          <category android:name="android.intent.category.LAUNCHER" />
-                      </intent-filter>
-                  </activity>
-              </application>
-          </manifest>
-          EOF
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application
+        android:label="مقيّم Claude"
+        android:supportsRtl="true"
+        android:theme="@android:style/Theme.Material.Light.DarkActionBar">
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+EOF
 
           cat > app/src/main/res/layout/activity_main.xml <<'EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
-              android:layout_width="match_parent"
-              android:layout_height="match_parent">
-              <LinearLayout
-                  android:layout_width="match_parent"
-                  android:layout_height="wrap_content"
-                  android:orientation="vertical"
-                  android:padding="16dp">
-                  <EditText android:id="@+id/server"
-                      android:layout_width="match_parent" android:layout_height="wrap_content"
-                      android:hint="رابط الخادم" android:inputType="textUri" />
-                  <EditText android:id="@+id/token"
-                      android:layout_width="match_parent" android:layout_height="wrap_content"
-                      android:hint="رمز الحماية (اختياري)" android:inputType="textPassword" />
-                  <EditText android:id="@+id/question"
-                      android:layout_width="match_parent" android:layout_height="wrap_content"
-                      android:hint="السؤال (اختياري)" android:minLines="2" />
-                  <EditText android:id="@+id/reply"
-                      android:layout_width="match_parent" android:layout_height="wrap_content"
-                      android:gravity="top" android:hint="الصق رد Claude هنا" android:minLines="6" />
-                  <Button android:id="@+id/btnSend"
-                      android:layout_width="match_parent" android:layout_height="wrap_content"
-                      android:layout_marginTop="12dp" android:text="أرسل للمحادثة للتقييم" />
-                  <TextView android:id="@+id/result"
-                      android:layout_width="match_parent" android:layout_height="wrap_content"
-                      android:layout_marginTop="16dp" android:textSize="16sp"
-                      android:textIsSelectable="true" />
-              </LinearLayout>
-          </ScrollView>
-          EOF
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="16dp">
+        <EditText android:id="@+id/server"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:hint="رابط الخادم" android:inputType="textUri" />
+        <EditText android:id="@+id/token"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:hint="رمز الحماية (اختياري)" android:inputType="textPassword" />
+        <EditText android:id="@+id/question"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:hint="السؤال (اختياري)" android:minLines="2" />
+        <EditText android:id="@+id/reply"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:gravity="top" android:hint="الصق رد Claude هنا" android:minLines="6" />
+        <Button android:id="@+id/btnSend"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="12dp" android:text="أرسل للمحادثة للتقييم" />
+        <TextView android:id="@+id/result"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="16dp" android:textSize="16sp"
+            android:textIsSelectable="true" />
+    </LinearLayout>
+</ScrollView>
+EOF
 
           cat > app/src/main/java/com/example/evaluator/MainActivity.kt <<'EOF'
-          package com.example.evaluator
+package com.example.evaluator
 
-          import android.app.Activity
-          import android.os.Bundle
-          import android.widget.Button
-          import android.widget.EditText
-          import android.widget.TextView
-          import org.json.JSONObject
-          import java.net.HttpURLConnection
-          import java.net.URL
+import android.app.Activity
+import android.os.Bundle
+import android.widget.Button
+import android.widget.EditText
+import android.widget.TextView
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 
-          class MainActivity : Activity() {
+class MainActivity : Activity() {
 
-              private val prefs by lazy { getSharedPreferences("settings", MODE_PRIVATE) }
+    private val prefs by lazy { getSharedPreferences("settings", MODE_PRIVATE) }
 
-              override fun onCreate(savedInstanceState: Bundle?) {
-                  super.onCreate(savedInstanceState)
-                  setContentView(R.layout.activity_main)
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
 
-                  val server = findViewById<EditText>(R.id.server)
-                  val token = findViewById<EditText>(R.id.token)
-                  val question = findViewById<EditText>(R.id.question)
-                  val reply = findViewById<EditText>(R.id.reply)
-                  val button = findViewById<Button>(R.id.btnSend)
-                  val result = findViewById<TextView>(R.id.result)
+        val server = findViewById<EditText>(R.id.server)
+        val token = findViewById<EditText>(R.id.token)
+        val question = findViewById<EditText>(R.id.question)
+        val reply = findViewById<EditText>(R.id.reply)
+        val button = findViewById<Button>(R.id.btnSend)
+        val result = findViewById<TextView>(R.id.result)
 
-                  server.setText(prefs.getString("server", ""))
-                  token.setText(prefs.getString("token", ""))
+        server.setText(prefs.getString("server", ""))
+        token.setText(prefs.getString("token", ""))
 
-                  fun show(text: String) = runOnUiThread {
-                      result.text = text
-                      button.isEnabled = true
-                  }
+        fun show(text: String) = runOnUiThread {
+            result.text = text
+            button.isEnabled = true
+        }
 
-                  button.setOnClickListener {
-                      val base = server.text.toString().trim().trimEnd('/')
-                      val tk = token.text.toString().trim()
-                      val q = question.text.toString().trim()
-                      val text = reply.text.toString().trim()
+        button.setOnClickListener {
+            val base = server.text.toString().trim().trimEnd('/')
+            val tk = token.text.toString().trim()
+            val q = question.text.toString().trim()
+            val text = reply.text.toString().trim()
 
-                      if (base.isEmpty() || text.isEmpty()) {
-                          result.text = "أدخل رابط الخادم والرد أولاً."
-                          return@setOnClickListener
-                      }
+            if (base.isEmpty() || text.isEmpty()) {
+                result.text = "أدخل رابط الخادم والرد أولاً."
+                return@setOnClickListener
+            }
 
-                      prefs.edit().putString("server", base).putString("token", tk).apply()
-                      button.isEnabled = false
-                      result.text = "جارٍ الإرسال إلى المحادثة..."
+            prefs.edit().putString("server", base).putString("token", tk).apply()
+            button.isEnabled = false
+            result.text = "جارٍ الإرسال إلى المحادثة..."
 
-                      Thread {
-                          try {
-                              val body = JSONObject().put("reply", text).put("question", q).toString()
-                              val id = JSONObject(http("POST", "$base/submit", tk, body)).getString("id")
-                              result.post { result.text = "أُرسل. بانتظار تقييم المحادثة..." }
+            Thread {
+                try {
+                    val body = JSONObject().put("reply", text).put("question", q).toString()
+                    val id = JSONObject(http("POST", "$base/submit", tk, body)).getString("id")
+                    result.post { result.text = "أُرسل. بانتظار تقييم المحادثة..." }
 
-                              repeat(100) {
-                                  Thread.sleep(3000)
-                                  val r = JSONObject(http("GET", "$base/result", tk, null))
-                                  if (r.optString("status") == "done" && r.optString("id") == id) {
-                                      show("الدقة: ${r.optInt("accuracy")}/10\n" +
-                                              "الوضوح: ${r.optInt("clarity")}/10\n" +
-                                              "الفائدة: ${r.optInt("helpfulness")}/10\n" +
-                                              "الأسلوب: ${r.optInt("tone")}/10\n\n" +
-                                              r.optString("summary"))
-                                      return@Thread
-                                  }
-                              }
-                              show("انتهت المهلة. تأكد أن المحادثة قيّمت الرد.")
-                          } catch (e: Exception) {
-                              show("خطأ: ${e.message}")
-                          }
-                      }.start()
-                  }
-              }
+                    repeat(100) {
+                        Thread.sleep(3000)
+                        val r = JSONObject(http("GET", "$base/result", tk, null))
+                        if (r.optString("status") == "done" && r.optString("id") == id) {
+                            show("الدقة: ${r.optInt("accuracy")}/10\n" +
+                                    "الوضوح: ${r.optInt("clarity")}/10\n" +
+                                    "الفائدة: ${r.optInt("helpfulness")}/10\n" +
+                                    "الأسلوب: ${r.optInt("tone")}/10\n\n" +
+                                    r.optString("summary"))
+                            return@Thread
+                        }
+                    }
+                    show("انتهت المهلة. تأكد أن المحادثة قيّمت الرد.")
+                } catch (e: Exception) {
+                    show("خطأ: ${e.message}")
+                }
+            }.start()
+        }
+    }
 
-              private fun http(method: String, url: String, token: String, body: String?): String {
-                  val c = (URL(url).openConnection() as HttpURLConnection).apply {
-                      requestMethod = method
-                      connectTimeout = 20000
-                      readTimeout = 30000
-                      setRequestProperty("Content-Type", "application/json")
-                      if (token.isNotEmpty()) setRequestProperty("x-token", token)
-                      if (body != null) {
-                          doOutput = true
-                          outputStream.use { it.write(body.toByteArray()) }
-                      }
-                  }
-                  val code = c.responseCode
-                  val stream = if (code in 200..299) c.inputStream else c.errorStream
-                  val text = stream.bufferedReader().use { it.readText() }
-                  if (code !in 200..299) throw Exception("HTTP $code: $text")
-                  return text
-              }
-          }
-          EOF
-
-      - name: Set up Android build
-        run: echo "project files ready"
+    private fun http(method: String, url: String, token: String, body: String?): String {
+        val c = (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = method
+            connectTimeout = 20000
+            readTimeout = 30000
+            setRequestProperty("Content-Type", "application/json")
+            if (token.isNotEmpty()) setRequestProperty("x-token", token)
+            if (body != null) {
+                doOutput = true
+                outputStream.use { it.write(body.toByteArray()) }
+            }
+        }
+        val code = c.responseCode
+        val stream = if (code in 200..299) c.inputStream else c.errorStream
+        val text = stream.bufferedReader().use { it.readText() }
+        if (code !in 200..299) throw Exception("HTTP $code: $text")
+        return text
+    }
+}
+EOF
 
       - name: Build debug APK
         run: gradle assembleDebug --no-daemon
